@@ -49,8 +49,9 @@ router.put('/layout', async (req, res, next) => {
 
     // 配置対象（有効かつ即会計以外）の現在値
     const { rows: current } = await query(
-      `SELECT id, layout_x, layout_y, layout_w, layout_h FROM tables WHERE is_active = TRUE AND table_type != 'immediate'`
+      `SELECT id, name, layout_x, layout_y, layout_w, layout_h FROM tables WHERE is_active = TRUE AND table_type != 'immediate'`
     );
+    const nameOf = new Map(current.map((r) => [r.id, r.name]));
     const byId = new Map(current.map((r) => [r.id, { ...r }]));
     for (const item of body) {
       if (!byId.has(item.id)) return res.status(400).json({ error: `unknown table id: ${item.id}` });
@@ -64,7 +65,11 @@ router.put('/layout', async (req, res, next) => {
       });
     }
     const result = validateLayout([...byId.values()]);
-    if (!result.ok) return res.status(400).json({ error: result.error });
+    if (!result.ok) {
+      // エラー文言の「id」をテーブル名に置き換える（画面にそのまま出すため）
+      const msg = result.error.replace(/「(\d+)」/g, (m, id) => `「${nameOf.get(Number(id)) ?? id}」`);
+      return res.status(400).json({ error: msg });
+    }
 
     const client = await pool.connect();
     try {

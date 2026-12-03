@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
-import { Button, Modal, Field, Input, Segmented, Alert, Badge, DataTable, Toolbar } from '../ui';
+import { Button, Modal, Field, Input, Segmented, Alert, Badge, DataTable, Toolbar, Tabs } from '../ui';
+import TableLayoutEditor from './TableLayoutEditor';
 
 // アイコン(小)
 const IconEdit = () => (
@@ -95,6 +96,8 @@ export default function TableManager() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [archivedOpen, setArchivedOpen] = useState(false);
+  // 'list' = 一覧（従来） / 'layout' = 店内配置の編集
+  const [tab, setTab] = useState('list');
 
   // 管理画面ではアーカイブ済み（is_active=false）も取得して「アーカイブ済み」セクションに表示する
   const { data: tables = [] } = useQuery({
@@ -172,6 +175,17 @@ export default function TableManager() {
         </Alert>
       )}
 
+      <Tabs
+        tabs={[{ id: 'list', label: '一覧' }, { id: 'layout', label: '配置' }]}
+        activeId={tab}
+        onChange={setTab}
+      />
+
+      {/* 店内配置の編集（配置タブ） */}
+      {tab === 'layout' && <TableLayoutEditor tables={activeTables} />}
+
+      {/* 一覧（従来の内容。タブ切替のため条件ブロックの中へ移動。既存行は削除していない） */}
+      {tab === 'list' && (
       <div className="space-y-5">
         <TableSection title="テーブル" rows={tableRows} typeLabel="テーブル" typeTone="info" onEdit={onEdit} onDelete={handleDelete} />
         <TableSection title="カウンター" rows={counterRows} typeLabel="カウンター" typeTone="success" onEdit={onEdit} onDelete={handleDelete} />
@@ -212,6 +226,7 @@ export default function TableManager() {
           </div>
         )}
       </div>
+      )}
 
       {/* 追加モーダル */}
       {addOpen && (

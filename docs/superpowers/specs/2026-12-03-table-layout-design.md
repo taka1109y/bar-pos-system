@@ -65,7 +65,7 @@
 - `tables` に列を追加: `layout_x INTEGER NULL`, `layout_y INTEGER NULL`, `layout_w INTEGER NOT NULL DEFAULT 3`, `layout_h INTEGER NOT NULL DEFAULT 2`
 - `GET /api/tables` は上記 4 列も返す
 - 一括保存 API: `PUT /api/tables/layout`　body `[{ id, layout_x, layout_y, layout_w, layout_h }]`
-  - クライアントは配置対象（有効かつ即会計以外）の **全テーブル** を毎回送る
+  - クライアントは**変更があった行だけ**を送る（全件送ると別端末が先に保存した配置を黙って上書きするため。実装時に変更）
   - サーバは DB の現在値に body を重ねた「保存後の全体像」で、範囲チェック（グリッド内に収まるか、サイズ制約）と重なりチェックを行う。失敗したら 400 で何も更新しない。body に無いテーブルは現状維持（差分送信でも安全）
   - トランザクションで body の行だけ更新し、成功時に `tables:changed` をブロードキャスト
   - 重なり判定は配置済み（`layout_x/y` が非 NULL）同士のみ対象
