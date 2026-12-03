@@ -394,6 +394,10 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
 
   // 会計モーダル(会計完了画面を含む)。会計後に order が null になっても
   // 直前のスナップショットで描画を維持し、閉じる操作まで消えないようにする。
+  // ※描画「位置」も固定が必要: React は key の無い子要素を親内の位置(index)で照合するため、
+  //   order=null で人数選択画面の分岐に切り替わった際に PaymentModal の位置が変わると
+  //   アンマウント→再マウントされ、内部 state(会計完了画面 payResult)が消えてしまう。
+  //   そのため両分岐とも Fragment の先頭(index 0)に {paymentModalEl} を置く。
   const paymentOrder   = order ?? lastOrderRef.current;
   const paymentModalEl = showPayment && paymentOrder ? (
     <PaymentModal
@@ -411,8 +415,10 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
   // ※会計直後もここに来るため、会計モーダルは必ず一緒に描画する(消えないように)
   if (!isLoading && !order) {
     return (
+      <>
+      {/* 会計モーダルは通常分岐と同じ位置(Fragment 先頭)に置き、分岐切替で再マウントされないようにする */}
+      {paymentModalEl}
       <div className="flex flex-col flex-1 bg-surface overflow-hidden">
-        {paymentModalEl}
         {/* ヘッダー */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-line bg-surface-sunken flex-shrink-0">
           <div>
@@ -444,10 +450,14 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
           )}
         </div>
       </div>
+      </>
     );
   }
 
   return (
+    <>
+    {/* 会計モーダルは人数選択分岐と同じ位置(Fragment 先頭)に置き、分岐切替で再マウントされないようにする */}
+    {paymentModalEl}
     <div className="flex flex-col flex-1 bg-surface overflow-hidden">
       {/* ヘッダー */}
       <div className="flex items-center justify-between px-5 py-4 border-b border-line bg-surface-sunken flex-shrink-0">
@@ -712,7 +722,8 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
         />
       )}
 
-      {paymentModalEl}
+      {/* ※{paymentModalEl} は Fragment 先頭へ移動(二重描画防止のためここでは描画しない) */}
     </div>
+    </>
   );
 }
