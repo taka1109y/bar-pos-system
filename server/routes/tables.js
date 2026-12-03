@@ -1,9 +1,9 @@
 const express = require('express');
 const router = express.Router();
-const { query } = require('../db/database');
+const { query, pool } = require('../db/database');
 const { broadcast } = require('../services/socketService');
 // 店内配置（フロアレイアウト）の範囲・重なり判定
-const { validateLayoutItem } = require('../utils/tableLayout');
+const { validateLayoutItem, validateLayout } = require('../utils/tableLayout');
 
 const VALID_TYPES = ['table', 'counter'];
 // 配置4列（GET / POST / PATCH の返却列に共通で付ける）
@@ -31,6 +31,61 @@ router.get('/immediate', async (_req, res, next) => {
     const { rows } = await query(`SELECT id, name, table_type, status FROM tables WHERE table_type = 'immediate' LIMIT 1`);
     if (!rows[0]) return res.status(404).json({ error: 'Immediate table not found' });
     res.json(rows[0]);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/tables/layout — 店内配置の一括保存（/:id 系より前に配置）
+// body: [{ id, layout_x, layout_y, layout_w, layout_h }]（クライアントは配置対象の全件を送る想定だが差分でも安全）
+// DB の現在値に body を重ねた「保存後の全体像」で範囲・重なりを検証し、NG なら 400 で何も更新しない。
+router.put('/layout', async (req, res, next) => {
+  try {
+    const body = req.body;
+    if (!Array.isArray(body)) return res.status(400).json({ error: 'body must be an array' });
+    for (const item of body) {
+      if (!item || !Number.isInteger(item.id)) return res.status(400).json({ error: 'each item needs an integer id' });
+    }
+
+    // 配置対象（有効かつ即会計以外）の現在値
+    const { rows: current } = await query(
+      `SELECT id, layout_x, layout_y, layout_w, layout_h FROM tables WHERE is_active = TRUE AND table_type != 'immediate'`
+    );
+    const byId = new Map(current.map((r) => [r.id, { ...r }]));
+    for (const item of body) {
+      if (!byId.has(item.id)) return res.status(400).json({ error: `unknown table id: ${item.id}` });
+      const cur = byId.get(item.id);
+      byId.set(item.id, {
+        id: item.id,
+        layout_x: item.layout_x === undefined ? cur.layout_x : item.layout_x,
+        layout_y: item.layout_y === undefined ? cur.layout_y : item.layout_y,
+        layout_w: item.layout_w === undefined ? cur.layout_w : item.layout_w,
+        layout_h: item.layout_h === undefined ? cur.layout_h : item.layout_h,
+      });
+    }
+    const result = validateLayout([...byId.values()]);
+    if (!result.ok) return res.status(400).json({ error: result.error });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const item of body) {
+        const m = byId.get(item.id);
+        await client.query(
+          'UPDATE tables SET layout_x = $1, layout_y = $2, layout_w = $3, layout_h = $4 WHERE id = $5',
+          [m.layout_x, m.layout_y, m.layout_w, m.layout_h, item.id]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    broadcast('tables:changed', {});
+    res.json({ ok: true, updated: body.length });
   } catch (err) {
     next(err);
   }
