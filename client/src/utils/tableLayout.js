@@ -69,3 +69,26 @@ export function fitScale(wPx, hPx) {
 export function isTiny(layoutH) {
   return layoutH === 1;
 }
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+// 描画用: 範囲外の座標・サイズ（DB 直接操作などで入った値）をキャンバス内に収める。
+// API 経路はすべて 400 で弾くので通常は恒等変換。レジ画面からテーブルが消えないための保険
+export function clampPlacement(item) {
+  const w = clamp(item.layout_w, 1, GRID_COLS);
+  const h = clamp(item.layout_h, 1, GRID_ROWS);
+  return {
+    x: clamp(item.layout_x, 0, GRID_COLS - w),
+    y: clamp(item.layout_y, 0, GRID_ROWS - h),
+    w, h,
+  };
+}
+
+// 配置編集のドロップ先判定: 'canvas'（キャンバス上）/ 'tray'（未配置トレイ上）/ 'none'（どちらでもない＝元に戻す）
+// rect は { left, top, right, bottom }（getBoundingClientRect 互換）。トレイを先に判定する
+export function classifyDrop(px, py, canvasRect, trayRect) {
+  const within = (r) => r && px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
+  if (within(trayRect)) return 'tray';
+  if (within(canvasRect)) return 'canvas';
+  return 'none';
+}

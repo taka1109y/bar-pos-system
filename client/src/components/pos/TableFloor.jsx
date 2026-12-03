@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { isLateNightNow } from '../../utils/lateNight';
-import { GRID_COLS, GRID_ROWS, isPlaced, fitScale, isTiny } from '../../utils/tableLayout';
+import { GRID_COLS, GRID_ROWS, isPlaced, fitScale, isTiny, clampPlacement } from '../../utils/tableLayout';
 import TableCard, { useNow } from './TableCard';
 
 // 店内配置図（読み取り専用）。レジ画面で配置済みテーブルが 1 つでもあるとき TableGrid から使われる。
@@ -81,7 +81,9 @@ export default function TableFloor({ tables, openOrders = [], selectedTableId, o
         >
           {placed.map((table) => {
             const order = orderByTable[table.id];
-            const wPx = table.layout_w * cell, hPx = table.layout_h * cell;
+            // 範囲外の値が DB に入っていてもキャンバス内に切り詰めて描く（テーブルが画面から消えない）
+            const p = clampPlacement(table);
+            const wPx = p.w * cell, hPx = p.h * cell;
             return (
               <TableCard
                 key={table.id}
@@ -92,11 +94,11 @@ export default function TableFloor({ tables, openOrders = [], selectedTableId, o
                 lateNightAmt={lateNightAmtOf(table, order)}
                 now={now}
                 scale={fitScale(wPx, hPx)}
-                tiny={isTiny(table.layout_h)}
+                tiny={isTiny(p.h)}
                 className="absolute"
                 style={{
-                  left: table.layout_x * cell,
-                  top: table.layout_y * cell,
+                  left: p.x * cell,
+                  top: p.y * cell,
                   width: wPx - CARD_GAP,
                   height: hPx - CARD_GAP,
                 }}

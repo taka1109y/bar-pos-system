@@ -5,7 +5,7 @@ import { Button, Alert } from '../ui';
 import TableCard from '../pos/TableCard';
 import {
   GRID_COLS, GRID_ROWS, MIN_W, MAX_W, MIN_H, MAX_H, DEFAULT_W, DEFAULT_H,
-  isPlaced, findOverlap, fitScale, isTiny,
+  isPlaced, findOverlap, fitScale, isTiny, classifyDrop,
 } from '../../utils/tableLayout';
 
 // 店内配置の編集（テーブル管理 › 配置）。
@@ -48,6 +48,7 @@ export default function TableLayoutEditor({ tables }) {
   const setDrag = (v) => { dragRef.current = v; setDragState(v); };
   const areaRef = useRef(null);
   const canvasRef = useRef(null);
+  const trayRef = useRef(null);
   const [cell, setCell] = useState(MIN_CELL);
 
   // 未編集の間はサーバ側の変更（別端末の保存など）に追従する
@@ -145,14 +146,16 @@ export default function TableLayoutEditor({ tables }) {
       return;
     }
     const gx = e.clientX - drag.offX, gy = e.clientY - drag.offY;
-    const inside = e.clientX >= c.left && e.clientX <= c.right && e.clientY >= c.top && e.clientY <= c.top + cell * GRID_ROWS;
+    // ドロップ先: キャンバス上（マス目へ吸着）／トレイ上（未配置へ）／どちらでもない（元に戻す）
+    const canvasArea = { left: c.left, top: c.top, right: c.right, bottom: c.top + cell * GRID_ROWS };
+    const zone = classifyDrop(e.clientX, e.clientY, canvasArea, trayRef.current?.getBoundingClientRect());
     let candidate = null;
-    if (inside) {
+    if (zone === 'canvas') {
       const x = clamp(Math.round((gx - c.left) / cell), 0, GRID_COLS - drag.item.layout_w);
       const y = clamp(Math.round((gy - c.top) / cell), 0, GRID_ROWS - drag.item.layout_h);
       candidate = { x, y, w: drag.item.layout_w, h: drag.item.layout_h };
     }
-    setDrag({ ...drag, ghost: { ...drag.ghost, x: gx, y: gy }, candidate });
+    setDrag({ ...drag, ghost: { ...drag.ghost, x: gx, y: gy }, candidate, zone });
   };
 
   const endDrag = (cancel = false) => {
@@ -167,9 +170,10 @@ export default function TableLayoutEditor({ tables }) {
       return;
     }
     if (!d.candidate) {
-      // キャンバス外で離した → 未配置へ（元々未配置なら何もしない）。
-      // トレイのカードは大きさが見えないため、既定の 3×2 に戻して次に置くとき驚かないようにする
-      if (isPlaced(d.item)) commit({ ...d.item, layout_x: null, layout_y: null, layout_w: DEFAULT_W, layout_h: DEFAULT_H });
+      // トレイの上で離した → 未配置へ（元々未配置なら何もしない）。
+      // トレイのカードは大きさが見えないため、既定の 3×2 に戻して次に置くとき驚かないようにする。
+      // トレイでもキャンバスでもない場所（キャンバスの端を数px はみ出した等）で離したら何もしない＝元の位置のまま
+      if (d.zone === 'tray' && isPlaced(d.item)) commit({ ...d.item, layout_x: null, layout_y: null, layout_w: DEFAULT_W, layout_h: DEFAULT_H });
       return;
     }
     if (isPlaced(d.item) && d.candidate.x === d.item.layout_x && d.candidate.y === d.item.layout_y) return;
@@ -227,8 +231,9 @@ export default function TableLayoutEditor({ tables }) {
       <div>
         <p className="text-[11px] font-bold text-faint tracking-wider mb-1.5">未配置（{unplaced.length}件）</p>
         <div
+          ref={trayRef}
           data-tray
-          className="relative flex flex-wrap gap-3 min-h-28 border border-dashed border-line rounded-xl p-3 bg-surface-sunken"
+          className={`relative flex flex-wrap gap-3 min-h-28 border border-dashed rounded-xl p-3 bg-surface-sunken transition-colors ${drag?.zone === 'tray' ? 'border-primary-400 bg-primary-50' : 'border-line'}`}
         >
           {unplaced.length === 0 && <p className="text-sm text-faint self-center">すべて配置済みです。カードをここへドラッグすると配置から外せます。</p>}
           {unplaced.map((d) => renderCard(d, { style: { position: 'relative', width: 176, height: 96 } }))}

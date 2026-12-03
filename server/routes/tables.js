@@ -37,7 +37,7 @@ router.get('/immediate', async (_req, res, next) => {
 });
 
 // PUT /api/tables/layout — 店内配置の一括保存（/:id 系より前に配置）
-// body: [{ id, layout_x, layout_y, layout_w, layout_h }]（クライアントは配置対象の全件を送る想定だが差分でも安全）
+// body: [{ id, layout_x, layout_y, layout_w, layout_h }]（クライアントは変更行のみ送る。全件でも差分でも安全）
 // DB の現在値に body を重ねた「保存後の全体像」で範囲・重なりを検証し、NG なら 400 で何も更新しない。
 router.put('/layout', async (req, res, next) => {
   try {
@@ -47,33 +47,39 @@ router.put('/layout', async (req, res, next) => {
       if (!item || !Number.isInteger(item.id)) return res.status(400).json({ error: 'each item needs an integer id' });
     }
 
-    // 配置対象（有効かつ即会計以外）の現在値
-    const { rows: current } = await query(
-      `SELECT id, name, layout_x, layout_y, layout_w, layout_h FROM tables WHERE is_active = TRUE AND table_type != 'immediate'`
-    );
-    const nameOf = new Map(current.map((r) => [r.id, r.name]));
-    const byId = new Map(current.map((r) => [r.id, { ...r }]));
-    for (const item of body) {
-      if (!byId.has(item.id)) return res.status(400).json({ error: `unknown table id: ${item.id}` });
-      const cur = byId.get(item.id);
-      byId.set(item.id, {
-        id: item.id,
-        layout_x: item.layout_x === undefined ? cur.layout_x : item.layout_x,
-        layout_y: item.layout_y === undefined ? cur.layout_y : item.layout_y,
-        layout_w: item.layout_w === undefined ? cur.layout_w : item.layout_w,
-        layout_h: item.layout_h === undefined ? cur.layout_h : item.layout_h,
-      });
-    }
-    const result = validateLayout([...byId.values()]);
-    if (!result.ok) {
-      // エラー文言の「id」をテーブル名に置き換える（画面にそのまま出すため）
-      const msg = result.error.replace(/「(\d+)」/g, (m, id) => `「${nameOf.get(Number(id)) ?? id}」`);
-      return res.status(400).json({ error: msg });
-    }
-
+    // 検証と更新を同一トランザクションで行い、対象行を FOR UPDATE でロックする
+    // （別端末の同時保存が双方とも旧状態で検証を通過して重なりが入るのを防ぐ）
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      // 配置対象（有効かつ即会計以外）の現在値
+      const { rows: current } = await client.query(
+        `SELECT id, name, layout_x, layout_y, layout_w, layout_h FROM tables WHERE is_active = TRUE AND table_type != 'immediate' FOR UPDATE`
+      );
+      const nameOf = new Map(current.map((r) => [r.id, r.name]));
+      const byId = new Map(current.map((r) => [r.id, { ...r }]));
+      for (const item of body) {
+        if (!byId.has(item.id)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: `unknown table id: ${item.id}` });
+        }
+        const cur = byId.get(item.id);
+        byId.set(item.id, {
+          id: item.id,
+          layout_x: item.layout_x === undefined ? cur.layout_x : item.layout_x,
+          layout_y: item.layout_y === undefined ? cur.layout_y : item.layout_y,
+          layout_w: item.layout_w === undefined ? cur.layout_w : item.layout_w,
+          layout_h: item.layout_h === undefined ? cur.layout_h : item.layout_h,
+        });
+      }
+      const result = validateLayout([...byId.values()]);
+      if (!result.ok) {
+        await client.query('ROLLBACK');
+        // エラー文言の「id」をテーブル名に置き換える（画面にそのまま出すため）
+        const msg = result.error.replace(/「(\d+)」/g, (m, id) => `「${nameOf.get(Number(id)) ?? id}」`);
+        return res.status(400).json({ error: msg });
+      }
+
       for (const item of body) {
         const m = byId.get(item.id);
         await client.query(
