@@ -21,36 +21,40 @@ function Numpad({ value, onChange, onConfirm, exactAmount }) {
     onChange(next);
   };
 
+  // キー高は可変(44〜56px)。画面が低い端末では段が縮み、5段すべてが「会計する」ボタンに
+  // 隠れず表示される(PaymentModal の Numpad と同じ方式。こちらは隙間 gap-2.5=10px 版)。
+  // ルートは flex(基準高 20rem=従来サイズ) + min/max 高で挟む
+  // (min = 5段×44px + 隙間4×10px = 260px / max = 5段×56px + 40px = 320px)。
   const digitBtn = (label) => (
     <button
       key={label}
       type="button"
       onClick={() => handleKey(label)}
-      className="h-14 rounded-xl text-base font-bold bg-surface border border-line hover:bg-surface-sunken text-heading shadow-sm transition-all active:scale-95"
+      className="h-full min-h-11 max-h-14 rounded-xl text-base font-bold bg-surface border border-line hover:bg-surface-sunken text-heading shadow-sm transition-all active:scale-95"
     >
       {label}
     </button>
   );
 
   return (
-    <div className="space-y-2.5">
-      <div className="grid grid-cols-3 gap-2.5">
+    <div className="flex flex-col gap-2.5 flex-[1_1_20rem] min-h-[16.25rem] max-h-[20rem]">
+      <div className="grid grid-cols-3 gap-2.5 flex-1 min-h-0">
         <button type="button" onClick={() => handleKey('C')}
-          className="h-14 rounded-xl text-base font-bold bg-surface-sunken hover:bg-surface-hover text-body transition-all active:scale-95">
+          className="h-full min-h-11 max-h-14 rounded-xl text-base font-bold bg-surface-sunken hover:bg-surface-hover text-body transition-all active:scale-95">
           C
         </button>
         <button type="button" onClick={() => handleKey('残額')}
-          className="col-span-2 h-14 rounded-xl text-base font-bold bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 transition-all active:scale-95">
+          className="col-span-2 h-full min-h-11 max-h-14 rounded-xl text-base font-bold bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 transition-all active:scale-95">
           残額
         </button>
       </div>
-      <div className="grid grid-cols-3 gap-2.5">{['7','8','9'].map(digitBtn)}</div>
-      <div className="grid grid-cols-3 gap-2.5">{['4','5','6'].map(digitBtn)}</div>
-      <div className="grid grid-cols-3 gap-2.5">{['1','2','3'].map(digitBtn)}</div>
-      <div className="grid grid-cols-3 gap-2.5">
+      <div className="grid grid-cols-3 gap-2.5 flex-1 min-h-0">{['7','8','9'].map(digitBtn)}</div>
+      <div className="grid grid-cols-3 gap-2.5 flex-1 min-h-0">{['4','5','6'].map(digitBtn)}</div>
+      <div className="grid grid-cols-3 gap-2.5 flex-1 min-h-0">{['1','2','3'].map(digitBtn)}</div>
+      <div className="grid grid-cols-3 gap-2.5 flex-1 min-h-0">
         {['0','00'].map(digitBtn)}
         <button type="button" onClick={() => handleKey('決定')}
-          className="h-14 rounded-xl text-base font-bold bg-primary-600 hover:bg-primary-700 text-white transition-all active:scale-95 shadow-sm">
+          className="h-full min-h-11 max-h-14 rounded-xl text-base font-bold bg-primary-600 hover:bg-primary-700 text-white transition-all active:scale-95 shadow-sm">
           決定
         </button>
       </div>
@@ -391,8 +395,8 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
             <p className="text-[11px] text-faint">チャージなし・即時会計</p>
           </div>
 
-          {/* 商品リスト */}
-          <div className="flex-1 overflow-y-auto min-h-0">
+          {/* 商品リスト(画面が低くても最低 64px は商品が見えるようにする。余裕があれば伸びる) */}
+          <div className="flex-1 overflow-y-auto min-h-16">
             {items.length === 0 ? (
               <div className="flex items-center justify-center h-full">
                 <p className="text-xs text-faint text-center px-6">
@@ -434,10 +438,13 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
             )}
           </div>
 
-          {/* 合計 + 支払いUI */}
-          <div className="flex-shrink-0 border-t border-line">
+          {/* 合計 + 支払いUI
+              flex-shrink-0 だと画面が低いとき「会計する」ボタンが画面外へ押し出されるため、
+              ブロック自体の縮小を許可(min-h-0)し、10キーを可変高で縮める→足りなければ内側をスクロール、
+              会計ボタンは flex-shrink-0 で常に画面内に残す */}
+          <div className="flex flex-col min-h-0 border-t border-line">
             {/* 合計行 */}
-            <div className="px-4 py-3.5 flex justify-between items-center bg-surface-sunken">
+            <div className="px-4 py-3.5 flex justify-between items-center bg-surface-sunken flex-shrink-0">
               <span className="text-xs font-semibold text-muted">
                 {discountAmount > 0 && (
                   <span className="text-red-500 mr-1.5">−¥{yen(discountAmount)}</span>
@@ -448,7 +455,7 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
             </div>
 
             {/* 割引登録 / 金券 */}
-            <div className="px-4 pt-4 pb-4 flex gap-4 border-b border-line">
+            <div className="px-4 pt-4 pb-4 flex gap-4 border-b border-line flex-shrink-0">
               <button
                 onClick={() => {
                   setDiscountType(savedDiscountType);
@@ -492,10 +499,11 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
               </button>
             </div>
 
-            {/* 支払い方法 + テンキー */}
-            <div className="p-4 space-y-4">
+            {/* 支払い方法 + テンキー(縮小可・収まらなければスクロール。PaymentModal 右パネルと同じ構造。
+                サイドパネルは高さに余裕が無いため間隔は gap-2.5=10px) */}
+            <div className="p-4 flex flex-col gap-2.5 min-h-0 overflow-y-auto">
               {/* 通常 / 分割 切替 */}
-              <div className="flex rounded-lg border border-line overflow-hidden text-sm font-semibold">
+              <div className="flex rounded-lg border border-line overflow-hidden text-sm font-semibold flex-shrink-0">
                 <button
                   onClick={() => switchSplitMode(false)}
                   className={`flex-1 py-2.5 transition-colors ${!splitMode ? 'bg-primary-600 text-white' : 'bg-surface text-muted hover:bg-surface-sunken'}`}
@@ -515,7 +523,7 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
               {/* 現金ボタン */}
               <button
                 onClick={() => { setPaymentMethod('cash'); setShowOtherPayment(false); setReceivedInput(''); }}
-                className={`w-full py-6 rounded-xl text-xl font-bold transition-all ${
+                className={`w-full py-6 rounded-xl text-xl font-bold transition-all flex-shrink-0 ${
                   paymentMethod === 'cash'
                     ? 'bg-primary-600 text-white shadow-md'
                     : 'bg-surface-sunken text-body hover:bg-surface-hover'
@@ -533,7 +541,7 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
                   if (next && paymentMethod === 'cash') setPaymentMethod('card');
                   if (!next) setPaymentMethod('cash');
                 }}
-                className={`w-full py-5 rounded-xl text-sm font-medium transition-all border ${
+                className={`w-full py-5 rounded-xl text-sm font-medium transition-all border flex-shrink-0 ${
                   paymentMethod !== 'cash'
                     ? 'border-primary-500 bg-primary-50 text-primary-700'
                     : 'border-line bg-surface text-body hover:bg-surface-sunken'
@@ -544,7 +552,7 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
 
               {/* カード / 電子マネー サブ選択 */}
               {showOtherPayment && (
-                <div className="flex gap-4">
+                <div className="flex gap-4 flex-shrink-0">
                   {[{ id: 'card', label: 'カード' }, { id: 'emoney', label: '電子マネー' }].map((m) => (
                     <button
                       key={m.id}
@@ -562,7 +570,7 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
               )}
 
               {/* 受取金額ディスプレイ + 残高・おつり */}
-              <div className="bg-surface border border-line rounded-xl overflow-hidden">
+              <div className="bg-surface border border-line rounded-xl overflow-hidden flex-shrink-0">
                 <div className="px-4 py-3 text-right">
                   <p className="text-[10px] text-faint mb-0.5">
                     {isCash ? 'お預かり（現金）' : ({ card: 'カード', emoney: '電子マネー' }[paymentMethod] ?? 'その他')}
@@ -590,18 +598,21 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
                 </div>
               </div>
 
-              {/* テンキー */}
+              {/* テンキー(Numpad の min/max 高で 44〜56px に伸縮。包みの min-h は Numpad の最小高(16.25rem)と同じにし、
+                  それ以上縮んで justify-end で上方向にはみ出す(上の要素に重なる)のを防ぐ。足りない分は親がスクロール) */}
+              <div className="flex-1 min-h-[16.25rem] flex flex-col justify-end">
               <Numpad
                 value={receivedInput}
                 onChange={setReceivedInput}
                 onConfirm={() => { if (canPay) { idemKeyRef.current = newIdempotencyKey(); setPayError(''); payMutation.mutate(); } }}
                 exactAmount={remainingAfterGift}
               />
+              </div>
                 </>
               ) : (
                 <>
                   {/* 分割: 方法行（タップで選択、テンキー入力→決定で確定） */}
-                  <div className="space-y-2">
+                  <div className="space-y-2 flex-shrink-0">
                     {SPLIT_METHODS.map((m) => {
                       const isActive = splitActive === m.id;
                       const shown = isActive && splitInput !== '' ? (parseInt(splitInput, 10) || 0) : splitAmounts[m.id];
@@ -627,7 +638,7 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
                   </div>
 
                   {/* 分割サマリ（差額 / おつり） */}
-                  <div className="bg-surface border border-line rounded-xl px-4 py-2.5 space-y-1">
+                  <div className="bg-surface border border-line rounded-xl px-4 py-2.5 space-y-1 flex-shrink-0">
                     <div className="flex justify-between text-sm">
                       <span className="text-muted">会計総額</span>
                       <span className="font-semibold text-heading">¥{yen(finalTotal)}</span>
@@ -657,24 +668,26 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
                   {/* 分割クリア */}
                   <button
                     onClick={clearSplit}
-                    className="w-full py-2.5 text-sm font-medium bg-surface-sunken hover:bg-surface-hover text-body rounded-lg transition-colors"
+                    className="w-full py-2.5 text-sm font-medium bg-surface-sunken hover:bg-surface-hover text-body rounded-lg transition-colors flex-shrink-0"
                   >
                     分割クリア
                   </button>
 
-                  {/* テンキー（決定で選択中の方法を確定） */}
+                  {/* テンキー（決定で選択中の方法を確定）(包みの min-h は Numpad の最小高(16.25rem)と同じ。上方向はみ出し防止) */}
+                  <div className="flex-1 min-h-[16.25rem] flex flex-col justify-end">
                   <Numpad
                     value={splitInput}
                     onChange={onSplitInput}
                     onConfirm={commitSplit}
                     exactAmount={splitFillValue}
                   />
+                  </div>
                 </>
               )}
             </div>
 
-            {/* 会計ボタン */}
-            <div className="px-4 pb-6 pt-2 border-t border-line">
+            {/* 会計ボタン(flex-shrink-0 で画面が低くても常に画面内に残す) */}
+            <div className="px-4 pb-6 pt-2 border-t border-line flex-shrink-0">
               {payError && (
                 <div className="flex items-start gap-2 p-3 mb-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm">
                   ⚠ {payError}

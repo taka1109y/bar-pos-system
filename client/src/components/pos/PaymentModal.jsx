@@ -22,36 +22,42 @@ function Numpad({ value, onChange, onConfirm, exactAmount }) {
     onChange(next);
   };
 
+  // キー高は可変(44〜56px)。画面が低い端末(iPad横向き等)では段が縮み、
+  // 5段すべてが会計ボタンに隠れず表示される。余裕がある画面では従来どおり 56px。
+  // 親(縦flex)の余り高さに合わせて伸縮するため、ルートは flex(基準高 19rem=従来サイズ) + min/max 高で挟む
+  // (min = 5段×44px + 隙間4×6px = 244px / max = 5段×56px + 24px = 304px)。
+  // ※基準高(flex-basis)を 19rem にしているのは、親の高さが内容依存(即会計パネル)でも
+  //   余裕がある限り従来の 56px キーで描画されるようにするため(flex-1 だと 44px に縮んでしまう)。
   const digitBtn = (label) => (
     <button
       key={label}
       type="button"
       onClick={() => handleKey(label)}
-      className="h-14 rounded-xl text-base font-bold bg-surface border border-line hover:bg-surface-sunken hover:border-line-strong text-heading shadow-sm transition-all active:scale-95"
+      className="h-full min-h-11 max-h-14 rounded-xl text-base font-bold bg-surface border border-line hover:bg-surface-sunken hover:border-line-strong text-heading shadow-sm transition-all active:scale-95"
     >
       {label}
     </button>
   );
 
   return (
-    <div className="space-y-1.5">
-      <div className="grid grid-cols-3 gap-1.5">
+    <div className="flex flex-col gap-1.5 flex-[1_1_19rem] min-h-[15.25rem] max-h-[19rem]">
+      <div className="grid grid-cols-3 gap-1.5 flex-1 min-h-0">
         <button type="button" onClick={() => handleKey('C')}
-          className="h-14 rounded-xl text-base font-bold bg-surface-sunken hover:bg-surface-hover text-body transition-all active:scale-95">
+          className="h-full min-h-11 max-h-14 rounded-xl text-base font-bold bg-surface-sunken hover:bg-surface-hover text-body transition-all active:scale-95">
           C
         </button>
         <button type="button" onClick={() => handleKey('残額')}
-          className="col-span-2 h-14 rounded-xl text-base font-bold bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 transition-all active:scale-95">
+          className="col-span-2 h-full min-h-11 max-h-14 rounded-xl text-base font-bold bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 transition-all active:scale-95">
           残額
         </button>
       </div>
-      <div className="grid grid-cols-3 gap-1.5">{['7','8','9'].map(digitBtn)}</div>
-      <div className="grid grid-cols-3 gap-1.5">{['4','5','6'].map(digitBtn)}</div>
-      <div className="grid grid-cols-3 gap-1.5">{['1','2','3'].map(digitBtn)}</div>
-      <div className="grid grid-cols-3 gap-1.5">
+      <div className="grid grid-cols-3 gap-1.5 flex-1 min-h-0">{['7','8','9'].map(digitBtn)}</div>
+      <div className="grid grid-cols-3 gap-1.5 flex-1 min-h-0">{['4','5','6'].map(digitBtn)}</div>
+      <div className="grid grid-cols-3 gap-1.5 flex-1 min-h-0">{['1','2','3'].map(digitBtn)}</div>
+      <div className="grid grid-cols-3 gap-1.5 flex-1 min-h-0">
         {['0','00'].map(digitBtn)}
         <button type="button" onClick={() => handleKey('決定')}
-          className="h-14 rounded-xl text-base font-bold bg-primary-600 hover:bg-primary-700 text-white transition-all active:scale-95 shadow-sm">
+          className="h-full min-h-11 max-h-14 rounded-xl text-base font-bold bg-primary-600 hover:bg-primary-700 text-white transition-all active:scale-95 shadow-sm">
           決定
         </button>
       </div>
@@ -554,7 +560,8 @@ export default function PaymentModal({ order, table, onClose, onPaid }) {
     <>
     {payResult && <PaymentResultModal result={payResult} onClose={onPaid} />}
     <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center z-50 p-3">
-      <div className="relative bg-surface-sunken rounded-xl w-full max-w-5xl shadow-2xl border border-line flex flex-col h-[88vh] overflow-hidden">
+      {/* 低い画面(iPad横向き等)では 88vh だと10キーが収まらないため、最低 640px(または画面いっぱい)まで使う */}
+      <div className="relative bg-surface-sunken rounded-xl w-full max-w-5xl shadow-2xl border border-line flex flex-col h-[88vh] min-h-[min(640px,calc(100dvh_-_1.5rem))] overflow-hidden">
 
         {/* ── サブモーダル ── */}
         {showDiscountModal && (
@@ -766,7 +773,9 @@ export default function PaymentModal({ order, table, onClose, onPaid }) {
               </button>
             </div>
 
-            <div className="flex-1 flex flex-col p-4 gap-4 overflow-hidden">
+            {/* overflow-hidden だと10キー下段が切り捨てられ会計ボタンに隠れて見えるため、
+                10キーを可変高で縮めても収まらない場合はスクロールで必ず操作可能にする */}
+            <div className="flex-1 flex flex-col p-4 gap-4 overflow-y-auto min-h-0">
 
               {/* 通常 / 分割 切替 */}
               <div className="flex rounded-lg border border-line overflow-hidden text-sm font-semibold flex-shrink-0">
@@ -864,8 +873,9 @@ export default function PaymentModal({ order, table, onClose, onPaid }) {
                 </div>
               </div>
 
-              {/* テンキー */}
-              <div className="flex-1 flex flex-col justify-end">
+              {/* テンキー(Numpad の min/max 高で 44〜56px に伸縮。包みの min-h は Numpad の最小高と同じにし、
+                  それ以上縮んで justify-end で上方向にはみ出す(上の要素に重なる)のを防ぐ。足りない分は親がスクロール) */}
+              <div className="flex-1 min-h-[15.25rem] flex flex-col justify-end">
                 <Numpad
                   value={receivedInput}
                   onChange={setReceivedInput}
@@ -938,8 +948,8 @@ export default function PaymentModal({ order, table, onClose, onPaid }) {
                     分割クリア
                   </button>
 
-                  {/* テンキー（決定で選択中の方法を確定） */}
-                  <div className="flex-1 flex flex-col justify-end">
+                  {/* テンキー（決定で選択中の方法を確定）(包みの min-h は Numpad の最小高と同じ。上方向はみ出し防止) */}
+                  <div className="flex-1 min-h-[15.25rem] flex flex-col justify-end">
                     <Numpad
                       value={splitInput}
                       onChange={onSplitInput}
