@@ -9,6 +9,12 @@ CREATE TABLE IF NOT EXISTS tables (
 ALTER TABLE tables ADD COLUMN IF NOT EXISTS table_type TEXT NOT NULL DEFAULT 'table';
 -- アーカイブ（ソフト削除）用。売上履歴のあるテーブルは物理削除せず is_active=FALSE で非表示にする
 ALTER TABLE tables ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+-- 店内配置（フロアレイアウト）。layout_x/layout_y が NULL = 未配置。マス目単位（16列×10行）。
+-- 手動適用用: deploy/migrations/2026-12-03_table_layout_up.sql（down で4列 DROP・可逆）
+ALTER TABLE tables ADD COLUMN IF NOT EXISTS layout_x INTEGER;
+ALTER TABLE tables ADD COLUMN IF NOT EXISTS layout_y INTEGER;
+ALTER TABLE tables ADD COLUMN IF NOT EXISTS layout_w INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE tables ADD COLUMN IF NOT EXISTS layout_h INTEGER NOT NULL DEFAULT 2;
 
 CREATE TABLE IF NOT EXISTS categories (
     id         SERIAL PRIMARY KEY,

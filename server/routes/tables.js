@@ -1,9 +1,13 @@
 const express = require('express');
 const router = express.Router();
-const { query } = require('../db/database');
+const { query, pool } = require('../db/database');
 const { broadcast } = require('../services/socketService');
+// 店内配置（フロアレイアウト）の範囲・重なり判定
+const { validateLayoutItem, validateLayout } = require('../utils/tableLayout');
 
 const VALID_TYPES = ['table', 'counter'];
+// 配置4列（GET / POST / PATCH の返却列に共通で付ける）
+const LAYOUT_COLS = 'layout_x, layout_y, layout_w, layout_h';
 
 // GET /api/tables
 // 既定では is_active=TRUE のみ返す（レジ・お客さん画面用）。
@@ -13,7 +17,7 @@ router.get('/', async (req, res, next) => {
     const includeArchived = req.query.include_archived === 'true';
     const activeFilter = includeArchived ? '' : 'AND is_active = TRUE';
     const { rows } = await query(
-      `SELECT id, name, table_type, status, is_active FROM tables WHERE table_type != 'immediate' ${activeFilter} ORDER BY id`
+      `SELECT id, name, table_type, status, is_active, ${LAYOUT_COLS} FROM tables WHERE table_type != 'immediate' ${activeFilter} ORDER BY id`
     );
     res.json(rows);
   } catch (err) {
@@ -27,6 +31,72 @@ router.get('/immediate', async (_req, res, next) => {
     const { rows } = await query(`SELECT id, name, table_type, status FROM tables WHERE table_type = 'immediate' LIMIT 1`);
     if (!rows[0]) return res.status(404).json({ error: 'Immediate table not found' });
     res.json(rows[0]);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/tables/layout — 店内配置の一括保存（/:id 系より前に配置）
+// body: [{ id, layout_x, layout_y, layout_w, layout_h }]（クライアントは変更行のみ送る。全件でも差分でも安全）
+// DB の現在値に body を重ねた「保存後の全体像」で範囲・重なりを検証し、NG なら 400 で何も更新しない。
+router.put('/layout', async (req, res, next) => {
+  try {
+    const body = req.body;
+    if (!Array.isArray(body)) return res.status(400).json({ error: 'body must be an array' });
+    for (const item of body) {
+      if (!item || !Number.isInteger(item.id)) return res.status(400).json({ error: 'each item needs an integer id' });
+    }
+
+    // 検証と更新を同一トランザクションで行い、対象行を FOR UPDATE でロックする
+    // （別端末の同時保存が双方とも旧状態で検証を通過して重なりが入るのを防ぐ）
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      // 配置対象（有効かつ即会計以外）の現在値
+      const { rows: current } = await client.query(
+        `SELECT id, name, layout_x, layout_y, layout_w, layout_h FROM tables WHERE is_active = TRUE AND table_type != 'immediate' FOR UPDATE`
+      );
+      const nameOf = new Map(current.map((r) => [r.id, r.name]));
+      const byId = new Map(current.map((r) => [r.id, { ...r }]));
+      for (const item of body) {
+        if (!byId.has(item.id)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: `unknown table id: ${item.id}` });
+        }
+        const cur = byId.get(item.id);
+        byId.set(item.id, {
+          id: item.id,
+          layout_x: item.layout_x === undefined ? cur.layout_x : item.layout_x,
+          layout_y: item.layout_y === undefined ? cur.layout_y : item.layout_y,
+          layout_w: item.layout_w === undefined ? cur.layout_w : item.layout_w,
+          layout_h: item.layout_h === undefined ? cur.layout_h : item.layout_h,
+        });
+      }
+      const result = validateLayout([...byId.values()]);
+      if (!result.ok) {
+        await client.query('ROLLBACK');
+        // エラー文言の「id」をテーブル名に置き換える（画面にそのまま出すため）
+        const msg = result.error.replace(/「(\d+)」/g, (m, id) => `「${nameOf.get(Number(id)) ?? id}」`);
+        return res.status(400).json({ error: msg });
+      }
+
+      for (const item of body) {
+        const m = byId.get(item.id);
+        await client.query(
+          'UPDATE tables SET layout_x = $1, layout_y = $2, layout_w = $3, layout_h = $4 WHERE id = $5',
+          [m.layout_x, m.layout_y, m.layout_w, m.layout_h, item.id]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    broadcast('tables:changed', {});
+    res.json({ ok: true, updated: body.length });
   } catch (err) {
     next(err);
   }
@@ -46,7 +116,7 @@ router.post('/', async (req, res, next) => {
       return res.status(400).json({ error: 'table_type must be table or counter' });
     }
     const { rows } = await query(
-      'INSERT INTO tables (name, table_type) VALUES ($1, $2) RETURNING id, name, table_type, status',
+      `INSERT INTO tables (name, table_type) VALUES ($1, $2) RETURNING id, name, table_type, status, ${LAYOUT_COLS}`,
       [name.trim(), table_type]
     );
     res.status(201).json(rows[0]);
@@ -59,8 +129,19 @@ router.post('/', async (req, res, next) => {
 router.patch('/:id', async (req, res, next) => {
   try {
     const { name, table_type, status, is_active } = req.body;
-    const { rows: existing } = await query('SELECT id FROM tables WHERE id = $1', [req.params.id]);
+    const { rows: existing } = await query(`SELECT id, ${LAYOUT_COLS} FROM tables WHERE id = $1`, [req.params.id]);
     if (!existing[0]) return res.status(404).json({ error: 'Table not found' });
+
+    // 配置4列（互換・デバッグ用の個別更新）。送られた分だけ DB 現在値にマージして範囲検証する
+    const layoutKeys = ['layout_x', 'layout_y', 'layout_w', 'layout_h'];
+    const layoutPatch = {};
+    for (const k of layoutKeys) if (req.body[k] !== undefined) layoutPatch[k] = req.body[k];
+    const hasLayout = Object.keys(layoutPatch).length > 0;
+    if (hasLayout) {
+      const merged = { id: existing[0].id, ...existing[0], ...layoutPatch };
+      const layoutErr = validateLayoutItem(merged);
+      if (layoutErr) return res.status(400).json({ error: layoutErr });
+    }
 
     if (is_active !== undefined && typeof is_active !== 'boolean') {
       return res.status(400).json({ error: 'is_active must be a boolean' });
@@ -85,12 +166,13 @@ router.patch('/:id', async (req, res, next) => {
     if (table_type !== undefined) { updates.push(`table_type = $${idx++}`); values.push(table_type); }
     if (status !== undefined)     { updates.push(`status = $${idx++}`);     values.push(status); }
     if (is_active !== undefined)  { updates.push(`is_active = $${idx++}`);  values.push(is_active); }
+    for (const k of Object.keys(layoutPatch)) { updates.push(`${k} = $${idx++}`); values.push(layoutPatch[k]); }
 
     if (updates.length === 0) return res.status(400).json({ error: 'No fields to update' });
 
     values.push(req.params.id);
     const { rows } = await query(
-      `UPDATE tables SET ${updates.join(', ')} WHERE id = $${idx} RETURNING id, name, table_type, status, is_active`,
+      `UPDATE tables SET ${updates.join(', ')} WHERE id = $${idx} RETURNING id, name, table_type, status, is_active, ${LAYOUT_COLS}`,
       values
     );
 
@@ -98,6 +180,10 @@ router.patch('/:id', async (req, res, next) => {
       broadcast('table:status_changed', { tableId: rows[0].id, status: rows[0].status });
     }
     if (is_active !== undefined) {
+      broadcast('tables:changed', {});
+    }
+    // 配置が変わったらレジ画面に再取得させる（is_active と同時指定でも二重送信は無害）
+    if (hasLayout && is_active === undefined) {
       broadcast('tables:changed', {});
     }
 
@@ -128,7 +214,9 @@ router.delete('/:id', async (req, res, next) => {
       [req.params.id]
     );
     if (allOrders.length > 0) {
-      await query('UPDATE tables SET is_active = FALSE WHERE id = $1', [req.params.id]);
+      // 旧: await query('UPDATE tables SET is_active = FALSE WHERE id = $1', [req.params.id]);
+      // アーカイブ時は配置も未設定に戻す（復元後に他テーブルと重ならないよう、置き直してもらう）
+      await query('UPDATE tables SET is_active = FALSE, layout_x = NULL, layout_y = NULL WHERE id = $1', [req.params.id]);
       broadcast('tables:changed', {});
       return res.json({ ok: true, archived: true });
     }

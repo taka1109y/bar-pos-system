@@ -37,6 +37,8 @@ export const api = {
   createTable: (data) => req('/tables', { method: 'POST', body: JSON.stringify(data) }),
   updateTable: (id, data) => req(`/tables/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   deleteTable: (id) => req(`/tables/${id}`, { method: 'DELETE' }),
+  // 店内配置の一括保存: items = [{ id, layout_x, layout_y, layout_w, layout_h }]
+  saveTableLayout: (items) => req('/tables/layout', { method: 'PUT', body: JSON.stringify(items) }),
 
   // Menu
   getMenu: () => req('/menu'),

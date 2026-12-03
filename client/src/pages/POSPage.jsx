@@ -188,6 +188,8 @@ export default function POSPage() {
     const handleKitchenNewItem = () => { playNotification(); };
     // 価格リセット(寄り付き market_open)実行で「本日の価格リセット未実施」バッジを即消す
     const handleMarketOpen = () => { queryClient.invalidateQueries({ queryKey: ['system-settings'] }); };
+    // テーブルの追加/アーカイブ/配置保存(tables:changed)で一覧を即時再取得（10秒ポーリングを待たない）
+    const handleTablesChanged = () => { queryClient.invalidateQueries({ queryKey: ['tables'] }); };
 
     socket.on('prices:updated',       handlePricesUpdated);
     socket.on('prices:sync',          handlePricesSync);
@@ -198,6 +200,7 @@ export default function POSPage() {
     socket.on('crash:ended',          handleCrashEnded);
     socket.on('kitchen:new_item',     handleKitchenNewItem);
     socket.on('market:open',          handleMarketOpen);
+    socket.on('tables:changed',       handleTablesChanged);
 
     return () => {
       socket.off('prices:updated',       handlePricesUpdated);
@@ -209,6 +212,7 @@ export default function POSPage() {
       socket.off('crash:ended',          handleCrashEnded);
       socket.off('kitchen:new_item',     handleKitchenNewItem);
       socket.off('market:open',          handleMarketOpen);
+      socket.off('tables:changed',       handleTablesChanged);
     };
   }, []);
 
