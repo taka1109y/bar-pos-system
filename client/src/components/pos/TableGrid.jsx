@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
 import { yen } from '../../utils/format';
 import { isLateNightNow } from '../../utils/lateNight';
+import { isPlaced } from '../../utils/tableLayout';
+import TableFloor from './TableFloor';
 
 function useNow() {
   const [now, setNow] = useState(() => Date.now());
@@ -36,6 +38,19 @@ export default function TableGrid({ tables, openOrders = [], selectedTableId, on
       <div className="flex items-center justify-center h-64 text-faint text-sm">
         テーブルがありません
       </div>
+    );
+  }
+
+  // 配置済み(layout_x/y が非NULL)が1つでもあれば店内配置図モード。無ければ従来グリッド(以下の既存コード)
+  if (tables.some(isPlaced)) {
+    return (
+      <TableFloor
+        tables={tables}
+        openOrders={openOrders}
+        selectedTableId={selectedTableId}
+        onSelectTable={onSelectTable}
+        settings={settings}
+      />
     );
   }
 
