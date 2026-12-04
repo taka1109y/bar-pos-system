@@ -203,6 +203,7 @@ late_night_amount = `itemsSubtotal × late_night_rate` (applied to items only �
 - **赤伝票（void-and-reissue）**: 当日の `paid` オーダーのみ操作可能。元オーダーを `black_cancelled` に変更し、`void`（証跡）と `red`（赤伝票、status='open'）を生成。二重取消し防止（`void` レコードの存在チェック）あり。`reports.js` の集計は `void`/`black_cancelled` を除外する。
 - **receipt_type**: `orders.receipt_type` は `'normal'`（通常）、`'black_cancelled'`（取消し済み黒伝票）、`'void'`（取消し証跡）、`'red'`（赤伝票）の4値。新規オーダー作成時は `'normal'`（デフォルト）。
 - **分割会計（複数支払い方法）**: 1会計を現金・カード・電子マネーに金額単位で分割できる。方法別金額を `orders.cash_amount`/`card_amount`/`emoney_amount` に保存し、**不変条件 `cash_amount + card_amount + emoney_amount = total_amount − gift_cert_amount`** を常に保つ（単一方法時は選んだ方法のカラム=`total_amount − gift_cert_amount`）。**金券（商品券）は非現金**として方法別カラムから差し引く（レジクローズの「商品券」行と現金在高の二重計上を防ぐ。釣り有りで金券>総額のときは負値＝払い出す釣り現金を表す）。`payment_method` は代表値（単一なら方法名、2方法以上なら `'split'`）。売上集計・レジ精算の方法別金額は必ず `SUM(cash_amount)` 等（**旧: `SUM(total_amount) FILTER (WHERE payment_method=...)` は使わない**）で集計する。これにより `RegisterClosePage` の現金在高（`cashSystem = registerOpenCash + cashPay.revenue`）が分割の現金分のみを正しく反映する。**金券とは併用不可**（金券を使う会計は単一方法）。UI: `PaymentModal`/`ImmediateCheckoutPanel` の「分割」トグルで方法別金額を入力（割当済=会計総額で会計可）。既存データは `schema.sql` のバックフィルで `payment_method` → 方法別カラムへ移行済み。
+  - **2026-12-04（重大②）: このバックフィル（`schema.sql`）はサーバ起動のたびに流れるため、金券で全額払いの会計（`gift_cert_amount >= total_amount`。方法別3カラムとも0が正しい）を対象から除外している**。除外が無かったため起動のたびに総額で上書きされ、方法別の集計とレジクローズの現金在高が金券の分だけずれていた。過去分の修復は `deploy/migrations/2026-12-04_giftfull_method_amounts_{up,down}.sql`（必ず修正版のデプロイ後に流す。修正前のコードへ戻すと、起動時に再び書き換わる）。
 
 
 # melta UI - AI向け指示

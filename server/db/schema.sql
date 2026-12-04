@@ -86,6 +86,10 @@ SET cash_amount   = CASE WHEN payment_method = 'cash'   THEN total_amount ELSE 0
     card_amount   = CASE WHEN payment_method = 'card'   THEN total_amount ELSE 0 END,
     emoney_amount = CASE WHEN payment_method = 'emoney' THEN total_amount ELSE 0 END
 WHERE status = 'paid' AND total_amount > 0
+  -- 2026-12-04（重大②）: 金券で全額払いの会計（金券＝総額）は3カラムとも0が正しい値（金券は非現金。
+  -- 不変条件は cash+card+emoney = total_amount − gift_cert_amount）。この文はサーバ起動のたびに流れるので、
+  -- 除外しないと起動のたびに総額で上書きされ、方法別の集計とレジクローズの現金在高が金券の分だけずれる
+  AND gift_cert_amount < total_amount
   AND cash_amount = 0 AND card_amount = 0 AND emoney_amount = 0;
 
 CREATE TABLE IF NOT EXISTS order_items (
