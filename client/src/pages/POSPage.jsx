@@ -190,6 +190,15 @@ export default function POSPage() {
     const handleMarketOpen = () => { queryClient.invalidateQueries({ queryKey: ['system-settings'] }); };
     // テーブルの追加/アーカイブ/配置保存(tables:changed)で一覧を即時再取得（10秒ポーリングを待たない）
     const handleTablesChanged = () => { queryClient.invalidateQueries({ queryKey: ['tables'] }); };
+    // 2026-12-04（重大①）: 再接続したら価格を取り直す。サーバは接続時に価格を送らないため、切断中の
+    // prices:updated / prices:sync を取りこぼすと、カードの表示と即会計の請求単価（価格ストア）が古いままになる。
+    // 暴落の開始・解除や価格リセットの通知も取りこぼし得るので、商品データ（暴落中表示の判定元）と設定も取り直す。
+    // 初回接続でも呼ばれるが、取得が1回増えるだけで害はない（OrderPanel/BoardPage/KitchenPage/TablePage と同じく 'connect' で拾う）。
+    const handleReconnect = () => {
+      api.getPrices().then(initPrices).catch(console.error);
+      queryClient.invalidateQueries({ queryKey: ['menu-staff'] });
+      queryClient.invalidateQueries({ queryKey: ['system-settings'] });
+    };
 
     socket.on('prices:updated',       handlePricesUpdated);
     socket.on('prices:sync',          handlePricesSync);
@@ -201,6 +210,7 @@ export default function POSPage() {
     socket.on('kitchen:new_item',     handleKitchenNewItem);
     socket.on('market:open',          handleMarketOpen);
     socket.on('tables:changed',       handleTablesChanged);
+    socket.on('connect',              handleReconnect);
 
     return () => {
       socket.off('prices:updated',       handlePricesUpdated);
@@ -213,6 +223,7 @@ export default function POSPage() {
       socket.off('kitchen:new_item',     handleKitchenNewItem);
       socket.off('market:open',          handleMarketOpen);
       socket.off('tables:changed',       handleTablesChanged);
+      socket.off('connect',              handleReconnect);
     };
   }, []);
 

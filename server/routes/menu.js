@@ -4,6 +4,8 @@ const { pool, query } = require('../db/database');
 const { broadcast } = require('../services/socketService');
 const crashCfg = require('../services/crashSettings');
 const pm = require('../services/pricingModel');
+// 2026-12-04（レビュー指摘）: 商品の作成・保存のあと、全端末へ最新価格を配信する（循環 require なし）
+const { broadcastPricesSync } = require('../services/pricingEngine');
 const logger = require('../utils/logger');
 
 // 手動暴落(フェーズ3)用の丸めヘルパー
@@ -425,6 +427,8 @@ router.post('/', async (req, res, next) => {
     await query('UPDATE menu_items SET engine_enabled = $2, crash_eligible = $3, crash_enabled = $3 WHERE id = $1',
       [rows[0].id, engV, crashV]);
     const { rows: result } = await query(`${ITEM_SELECT} WHERE m.id = $1`, [rows[0].id]);
+    // 2026-12-04（レビュー指摘）: 新しい商品の価格を全端末（ボード・卓・レジの価格ストア）へ配信する。
+    broadcastPricesSync().catch((e) => logger.error({ err: e, id: rows[0].id }, 'menu POST: prices:sync 配信に失敗'));
     res.status(201).json(result[0]);
   } catch (err) {
     if (err.code === '23503') return res.status(400).json({ error: 'category_id does not exist' });
@@ -851,6 +855,9 @@ router.patch('/:id', async (req, res, next) => {
       );
     }
 
+    // 2026-12-04（重大①③・レビュー指摘）: 保存で価格・帯・表示対象が変わり得るので、全端末（ボード・卓・レジの
+    // 価格ストア＝即会計の請求単価）へ最新価格を配信する。失敗しても保存は済んでいるので記録だけして応答する。
+    broadcastPricesSync().catch((e) => logger.error({ err: e, id: req.params.id }, 'menu PATCH: prices:sync 配信に失敗'));
     const { rows: result } = await query(`${ITEM_SELECT} WHERE m.id = $1`, [req.params.id]);
     res.json(result[0]);
   } catch (err) {
