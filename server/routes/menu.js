@@ -788,8 +788,21 @@ router.patch('/:id', async (req, res, next) => {
       updates.push(`max_price = $${idx++}`);       values.push(L.max);
       updates.push(`price_step_up = $${idx++}`);   values.push(L.step);
       updates.push(`price_step_down = $${idx++}`); values.push(L.step);
-      updates.push(`current_price = $${idx++}`);   values.push(L.current);
-      followedCurrentPrice = L.current;
+      // 2026-12-04（保存で中心に戻る件）: 価格の前提（定価・変動フラグ・ドリンク区分・時価区分・ロック指定）が
+      // 変わらない保存（名前や画像だけの変更など）では現在価格を中心へ戻さず、今の位置を新しい帯へ収める
+      // （「動く範囲」変更時の recomputeBands と同じ扱い）。中心へ戻すとカテゴリ内の段の合計（ゼロサム）が崩れる。
+      // 帯（下限・上限・呼値）は従来どおり毎回作り直す（レシピ原価の変化を下限へ反映するため）。
+      // 比較は型をそろえる（商品管理画面は is_drink を 1/0 の数値で送る）。
+      // 旧: values.push(L.current) / followedCurrentPrice = L.current（保存のたびに中心へ戻していた）
+      const pricingInputsChanged = (base_price !== undefined && Number(base_price) !== existing[0].base_price)
+        || engineToggled || req.body.price_locked !== undefined
+        || Boolean(isDrinkEff) !== Boolean(existing[0].is_drink)
+        || Boolean(priceEditableEff) !== Boolean(existing[0].price_editable);
+      const nextCurrent = pricingInputsChanged
+        ? L.current
+        : Math.min(L.max, Math.max(L.min, existing[0].current_price));
+      updates.push(`current_price = $${idx++}`);   values.push(nextCurrent);
+      followedCurrentPrice = nextCurrent;
       ladderUpdated = true;
     }
     // 2026-12-04（重大③・レビュー指摘）: 暴落中に変動フラグを切り替えたときは、帯（下限・上限・呼値）だけ作り直し、
