@@ -4,6 +4,9 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
 import { newIdempotencyKey } from '../../utils/uuid';
 import { useToastStore } from '../../store/useToastStore';
+// 2026-12-04（重大①）: カートの単価は商品カードの表示価格（価格ストア）から取る
+import usePriceStore from '../../store/usePriceStore';
+import { livePriceOf } from '../../utils/livePrice';
 import socket from '../../socket';
 import MenuGrid from './MenuGrid';
 import { DiscountModal, GiftCertModal, PaymentResultModal } from './PaymentModal';
@@ -178,7 +181,10 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
     addStaged({
       menu_item_id: menuItem.id,
       item_name:    menuItem.name,
-      unit_price:   Math.round(menuItem.current_price ?? menuItem.base_price ?? 0),
+      // 2026-12-04（重大①）: タップした時点のカード表示価格（価格ストア）で確定する。
+      // 旧: Math.round(menuItem.current_price ?? menuItem.base_price ?? 0)＝画面を開いた時点の商品データで、
+      // 価格が動いても更新されず、暴落中でも通常価格で請求していた。
+      unit_price:   livePriceOf(usePriceStore.getState().prices, menuItem),
       is_drink:     !!menuItem.is_drink,
     }, true);
   };
@@ -188,7 +194,9 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
     const mi = menuItems.find((m) => m.id === choiceItem.menu_item_id);
     const choices = mi?.question_choices || [];
     const deltaOf = (label) => Number((choices.find((c) => c.label === label)?.priceDelta) || 0);
-    let price = Math.round(mi?.current_price ?? mi?.base_price ?? 0);
+    // 2026-12-04（重大①）: 選択肢つき商品も、確定した時点のカード表示価格（価格ストア）を基準にする。
+    // 旧: Math.round(mi?.current_price ?? mi?.base_price ?? 0)（画面を開いた時点の商品データ）
+    let price = livePriceOf(usePriceStore.getState().prices, mi);
     let labelStr = '';
     if (choiceItem.allowQuantity) {
       price += chosen.reduce((s, c) => s + deltaOf(c.label) * (parseInt(c.count, 10) || 0), 0);
@@ -243,6 +251,16 @@ export default function ImmediateCheckoutPanel({ menuItems, categories, subcateg
         allowQuantity: !!mi.question_allow_quantity,
       });
       return;
+    }
+    // 2026-12-04（重大①・レビュー指摘）: 「＋」も商品をもう1点入れる操作なので、その時点のカード表示価格で入れる。
+    // 行の単価と違う（暴落・シーソーで価格が動いた）ときは、同じ単価の行へ加算するか新しい行にする
+    // （席の注文で商品を追加したときと同じく追加した時点の価格。既にある行の単価は変えない）。
+    if (mi) {
+      const live = livePriceOf(usePriceStore.getState().prices, mi);
+      if (live !== line.unit_price) {
+        addStaged({ menu_item_id: line.menu_item_id, item_name: line.item_name, unit_price: live, is_drink: line.is_drink }, true);
+        return;
+      }
     }
     setLineQty(line.key, line.quantity + 1);
   };

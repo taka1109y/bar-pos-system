@@ -4,6 +4,8 @@ const { pool, query } = require('../db/database');
 const { broadcast } = require('../services/socketService');
 const crashCfg = require('../services/crashSettings');
 const pm = require('../services/pricingModel');
+// 2026-12-04（レビュー指摘）: 商品の作成・保存のあと、全端末へ最新価格を配信する（循環 require なし）
+const { broadcastPricesSync } = require('../services/pricingEngine');
 const logger = require('../utils/logger');
 
 // 手動暴落(フェーズ3)用の丸めヘルパー
@@ -17,9 +19,14 @@ let _manualCrashTimer = null;
 // max=ceiling(n=+10)、current=pricing_base(n=0＝寄り付き位置)。
 // ロック/非ドリンク/時価(price_editable)/engine_off は固定価格(min=max=current=base＝常に定価・markup非適用)。
 // ※旧 Phase6版(effectiveSoftFloor/anchorP6/maxP6)は pricingModel に DEPRECATED 残置(rollback用)。
-function computeLadder(base, cost, { locked, isDrink, priceEditable }) {
+// 2026-12-04（重大③）: engineEnabled（engine_enabled）を受け取る。省略時は true（変動オン）＝従来の呼び出しと同じ結果。
+// 旧: function computeLadder(base, cost, { locked, isDrink, priceEditable }) {
+function computeLadder(base, cost, { locked, isDrink, priceEditable, engineEnabled = true }) {
   const variable = isDrink && !priceEditable && !locked;
   const step = pm.gridStep(base);
+  // 2026-12-04（重大③）: engine_off（自動変動オフ）は常に定価で固定する（上のコメントの仕様どおり。markup 非適用）。
+  // 以前は engine_enabled を見ておらず、変動オフで作成・切替したドリンクが中心（定価×1.1）・帯付きで登録されていた。
+  if (!engineEnabled) return { min: base, max: base, step, current: base };
   if (!variable) {
     // 固定価格は常に定価(base)。markup 非適用。
     return { min: base, max: base, step, current: base };
@@ -398,8 +405,12 @@ router.post('/', async (req, res, next) => {
     }
     // Phase4/5: min/max/段(呼値)は基準価格から自動計算（手動入力は無視）。
     // ロック(price_locked)/非ドリンク/時価は固定価格(min=max)。原価は作成時0（レシピは後付け）。
+    // 2026-12-04（重大③）: 変動フラグ（未指定はオン）を帯の計算より先に決め、変動オフは定価で固定して登録する
+    // （下の Phase6-5 のフラグ保存と同じ判定）。
+    const engOnCreate = req.body.engine_enabled !== undefined ? Boolean(req.body.engine_enabled) : true;
     const ladder = computeLadder(Number(base_price), 0, {
       locked: Boolean(req.body.price_locked), isDrink: is_drink, priceEditable: price_editable,
+      engineEnabled: engOnCreate,
     });
     const minP = ladder.min, maxP = ladder.max, stepUp = ladder.step, stepDn = ladder.step, curP = ladder.current;
     // 質問が無い商品は複数選択/数量指定フラグを強制的に false にする
@@ -425,6 +436,8 @@ router.post('/', async (req, res, next) => {
     await query('UPDATE menu_items SET engine_enabled = $2, crash_eligible = $3, crash_enabled = $3 WHERE id = $1',
       [rows[0].id, engV, crashV]);
     const { rows: result } = await query(`${ITEM_SELECT} WHERE m.id = $1`, [rows[0].id]);
+    // 2026-12-04（レビュー指摘）: 新しい商品の価格を全端末（ボード・卓・レジの価格ストア）へ配信する。
+    broadcastPricesSync().catch((e) => logger.error({ err: e, id: rows[0].id }, 'menu POST: prices:sync 配信に失敗'));
     res.status(201).json(result[0]);
   } catch (err) {
     if (err.code === '23503') return res.status(400).json({ error: 'category_id does not exist' });
@@ -723,6 +736,7 @@ router.patch('/:id', async (req, res, next) => {
       `SELECT m.id, m.min_price::float AS min_price, m.max_price::float AS max_price, m.is_crashed,
          m.base_price::float AS base_price, m.current_price::float AS current_price,
          m.is_drink, m.price_editable, m.engine_enabled,
+         m.is_active, -- 2026-12-04: 再表示（無効→有効）の判定に使う
          COALESCE((SELECT SUM(r.usage_quantity * i.cost_per_purchase_unit / NULLIF(i.purchase_quantity, 0))
            FROM recipes r JOIN ingredients i ON r.ingredient_id = i.id WHERE r.menu_item_id = m.id), 0)::float AS cost
        FROM menu_items m WHERE m.id = $1`, [req.params.id]);
@@ -753,21 +767,69 @@ router.patch('/:id', async (req, res, next) => {
     // 食品/時価/ロックは固定価格(min=max)。手動 min/max/step 入力は使わない。
     let followedCurrentPrice = null; // 計装(1-1): 追従で更新した current_price（price_events記録用）
     let ladderUpdated = false;
-    const recompute = base_price !== undefined || req.body.price_locked !== undefined;
+    // 2026-12-04（重大③）: 変動フラグの実効値（未指定なら既存値）と、今回の保存で切り替わるか。
+    const engineEff = req.body.engine_enabled !== undefined ? Boolean(req.body.engine_enabled) : Boolean(existing[0].engine_enabled);
+    const engineToggled = engineEff !== Boolean(existing[0].engine_enabled);
+    // 2026-12-04（重大③）: 変動フラグの切替でも再計算する（オフ＝定価固定／オン＝帯を作る）。
+    // 旧: base_price !== undefined || req.body.price_locked !== undefined（定価を付けずにオフにすると帯が残っていた）
+    const recompute = base_price !== undefined || req.body.price_locked !== undefined || engineToggled;
     if (recompute && !existing[0].is_crashed) {
       const newBase = base_price !== undefined ? Number(base_price) : existing[0].base_price;
       const isDrinkEff = is_drink !== undefined ? Boolean(is_drink) : existing[0].is_drink;
       const priceEditableEff = price_editable !== undefined ? Boolean(price_editable) : existing[0].price_editable;
+      // 2026-12-04（重大③）: オフ→オンの切替では「下限＝上限」をロック扱いしない。変動オフの品は下限＝上限＝定価で
+      // 保存されているため、旧推定のままだとオンにしても帯が作られなかった。
+      // 旧: : (existing[0].min_price === existing[0].max_price);
       const locked = req.body.price_locked !== undefined
         ? Boolean(req.body.price_locked)
-        : (existing[0].min_price === existing[0].max_price);
-      const L = computeLadder(newBase, existing[0].cost || 0, { locked, isDrink: isDrinkEff, priceEditable: priceEditableEff });
+        : ((engineToggled && engineEff) ? false : (existing[0].min_price === existing[0].max_price));
+      // 2026-12-04（重大③）: 変動フラグを渡す（オフなら定価固定）。
+      // 旧: computeLadder(newBase, existing[0].cost || 0, { locked, isDrink: isDrinkEff, priceEditable: priceEditableEff })
+      const L = computeLadder(newBase, existing[0].cost || 0, { locked, isDrink: isDrinkEff, priceEditable: priceEditableEff, engineEnabled: engineEff });
       updates.push(`min_price = $${idx++}`);       values.push(L.min);
       updates.push(`max_price = $${idx++}`);       values.push(L.max);
       updates.push(`price_step_up = $${idx++}`);   values.push(L.step);
       updates.push(`price_step_down = $${idx++}`); values.push(L.step);
-      updates.push(`current_price = $${idx++}`);   values.push(L.current);
-      followedCurrentPrice = L.current;
+      // 2026-12-04（保存で中心に戻る件）: 価格の前提（定価・変動フラグ・ドリンク区分・時価区分・ロック指定）が
+      // 変わらない保存（名前や画像だけの変更など）では現在価格を中心へ戻さず、今の位置を新しい帯へ収める
+      // （「動く範囲」変更時の recomputeBands と同じ扱い）。中心へ戻すとカテゴリ内の段の合計（ゼロサム）が崩れる。
+      // 帯（下限・上限・呼値）は従来どおり毎回作り直す（レシピ原価の変化を下限へ反映するため）。
+      // 比較は型をそろえる（商品管理画面は is_drink を 1/0 の数値で送る）。
+      // 旧: values.push(L.current) / followedCurrentPrice = L.current（保存のたびに中心へ戻していた）
+      const pricingInputsChanged = (base_price !== undefined && Number(base_price) !== existing[0].base_price)
+        || engineToggled || req.body.price_locked !== undefined
+        || Boolean(isDrinkEff) !== Boolean(existing[0].is_drink)
+        || Boolean(priceEditableEff) !== Boolean(existing[0].price_editable)
+        // 2026-12-04（レビュー指摘）: 再表示（無効→有効）も前提の変化として中心へ戻す。寄り付き（doMarketOpen）は
+        // 有効な品だけを中心へ戻すため、無効のあいだに寄り付きを挟むと、前の営業日の段のまま戻ってしまう。
+        // 修正前は保存のたびに中心へ戻っていたので、再表示の扱いは従来と同じ（同じ夜に一時的に隠して戻した品も中心から）。
+        || (is_active !== undefined && Boolean(is_active) && !existing[0].is_active);
+      const nextCurrent = pricingInputsChanged
+        ? L.current
+        : Math.min(L.max, Math.max(L.min, existing[0].current_price));
+      updates.push(`current_price = $${idx++}`);   values.push(nextCurrent);
+      followedCurrentPrice = nextCurrent;
+      ladderUpdated = true;
+    }
+    // 2026-12-04（重大③・レビュー指摘）: 暴落中に変動フラグを切り替えたときは、帯（下限・上限・呼値）だけ作り直し、
+    // 現在価格（暴落価格）は触らない。解除時に performManualCrashReset が「下限＝上限なら定価」へ戻す（オフ→定価固定）、
+    // 帯があれば暴落前の段へ戻す（オン）。従来は暴落中の切替で帯が残り、オフにしても解除後に定価×1.1 の段へ戻っていた。
+    // 暴落中にオフ→オンにした品は、暴落前の価格＝定価の段（中心より下）から始まり、次の寄り付きで中心へ戻る
+    // （平常時の切替は中心から。まれな操作なので許容。2026-12-04 実装後レビューで確認）。
+    if (engineToggled && existing[0].is_crashed && !ladderUpdated) {
+      const Lc = computeLadder(
+        base_price !== undefined ? Number(base_price) : existing[0].base_price,
+        existing[0].cost || 0,
+        {
+          locked: req.body.price_locked !== undefined ? Boolean(req.body.price_locked) : false,
+          isDrink: is_drink !== undefined ? Boolean(is_drink) : existing[0].is_drink,
+          priceEditable: price_editable !== undefined ? Boolean(price_editable) : existing[0].price_editable,
+          engineEnabled: engineEff,
+        });
+      updates.push(`min_price = $${idx++}`);       values.push(Lc.min);
+      updates.push(`max_price = $${idx++}`);       values.push(Lc.max);
+      updates.push(`price_step_up = $${idx++}`);   values.push(Lc.step);
+      updates.push(`price_step_down = $${idx++}`); values.push(Lc.step);
       ladderUpdated = true;
     }
     // 後方互換: 再計算しない場合のみ従来の手動 min/max/step を受ける
@@ -851,6 +913,9 @@ router.patch('/:id', async (req, res, next) => {
       );
     }
 
+    // 2026-12-04（重大①③・レビュー指摘）: 保存で価格・帯・表示対象が変わり得るので、全端末（ボード・卓・レジの
+    // 価格ストア＝即会計の請求単価）へ最新価格を配信する。失敗しても保存は済んでいるので記録だけして応答する。
+    broadcastPricesSync().catch((e) => logger.error({ err: e, id: req.params.id }, 'menu PATCH: prices:sync 配信に失敗'));
     const { rows: result } = await query(`${ITEM_SELECT} WHERE m.id = $1`, [req.params.id]);
     res.json(result[0]);
   } catch (err) {
@@ -871,3 +936,5 @@ router.delete('/:id', async (req, res, next) => {
 
 module.exports = router;
 module.exports.startCrashWatcher = startCrashWatcher;
+// 2026-12-04: 帯の計算をユニットテスト（menu.ladder.test.js）から呼べるよう公開（動作は変えない）
+module.exports.computeLadder = computeLadder;

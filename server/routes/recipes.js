@@ -2,6 +2,9 @@ const express = require('express');
 const router = express.Router();
 const { pool, query } = require('../db/database');
 const pm = require('../services/pricingModel');
+// 2026-12-04（レビュー指摘）: レシピ保存で下限・現在価格が動き得るので、保存後に全端末へ最新価格を配信する
+const { broadcastPricesSync } = require('../services/pricingEngine');
+const logger = require('../utils/logger');
 
 // 商品1件のレシピ（材料リスト + recipe_notes）を返すヘルパー
 async function fetchRecipeForMenu(menuItemId) {
@@ -122,6 +125,10 @@ router.put('/menu/:menuItemId', async (req, res, next) => {
     }
 
     await client.query('COMMIT');
+
+    // 2026-12-04（レビュー指摘）: 原価の変化で下限・現在価格が動き得るので、全端末（ボード・卓・レジの価格ストア＝
+    // 即会計の請求単価）へ最新価格を配信する。失敗しても保存は済んでいるので記録だけして応答する。
+    broadcastPricesSync().catch((e) => logger.error({ err: e, menuItemId }, 'recipes PUT: prices:sync 配信に失敗'));
 
     const recipe = await fetchRecipeForMenu(menuItemId);
     res.json(recipe);

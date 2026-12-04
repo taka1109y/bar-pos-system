@@ -75,6 +75,8 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS charge_amount       NUMERIC(10,2) NO
 
 -- 分割会計（複数支払い方法）: 方法ごとの金額。不変条件 cash+card+emoney = total_amount。
 -- payment_method は代表値（単一なら方法名、分割なら 'split'）として残す。
+-- 2026-12-04 注記: 金券（非現金）を差し引く現在の不変条件は cash+card+emoney = total_amount − gift_cert_amount
+-- （上の「= total_amount」は導入時の記述）。釣りありで金券＞総額のときは代表方法の列が負（払い出す釣り）になる。
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS cash_amount   NUMERIC(10,2) NOT NULL DEFAULT 0;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_amount   NUMERIC(10,2) NOT NULL DEFAULT 0;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS emoney_amount NUMERIC(10,2) NOT NULL DEFAULT 0;
@@ -86,6 +88,10 @@ SET cash_amount   = CASE WHEN payment_method = 'cash'   THEN total_amount ELSE 0
     card_amount   = CASE WHEN payment_method = 'card'   THEN total_amount ELSE 0 END,
     emoney_amount = CASE WHEN payment_method = 'emoney' THEN total_amount ELSE 0 END
 WHERE status = 'paid' AND total_amount > 0
+  -- 2026-12-04（重大②）: 金券で全額払いの会計（金券＝総額）は3カラムとも0が正しい値（金券は非現金。
+  -- 不変条件は cash+card+emoney = total_amount − gift_cert_amount）。この文はサーバ起動のたびに流れるので、
+  -- 除外しないと起動のたびに総額で上書きされ、方法別の集計とレジクローズの現金在高が金券の分だけずれる
+  AND gift_cert_amount < total_amount
   AND cash_amount = 0 AND card_amount = 0 AND emoney_amount = 0;
 
 CREATE TABLE IF NOT EXISTS order_items (
