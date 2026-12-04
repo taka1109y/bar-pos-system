@@ -19,7 +19,8 @@ SELECT '② 参考: その他の不変条件くずれ' AS check_name, count(*) A
    AND NOT (gift_cert_amount = total_amount AND cash_amount + card_amount + emoney_amount = total_amount);
 
 -- ③ 変動オフなのに定価で固定されていないドリンク（→ 2026-12-04_engine_off_fixed_price_up.sql の対象。
---    ただし is_crashed の行は up の対象外＝暴落の解除後に改めて確認する）
+--    ただし is_crashed の行は up の対象外。暴落を片付けたあと（非表示なら再表示→暴落解除）、商品管理でその品を
+--    保存し直すと定価で固定される。backup 表が残るので、up を流し直してもその品は拾わない）
 SELECT '③ 変動オフで定価固定でない' AS check_name, id, name, is_active, is_crashed,
        base_price::int, current_price::int, min_price::int, max_price::int
   FROM menu_items

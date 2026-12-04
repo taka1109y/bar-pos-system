@@ -7,7 +7,8 @@
 --       is_active は問わない（非表示の品も、再表示したときに正しい定価で出るように）。
 -- 暴落中（有効な品に is_crashed がある）は実行しない（下の DO ブロックで中止する。解除後に流す）。
 --       非表示のまま is_crashed が残った品（解除処理の対象外）は、暴落価格を退避・上書きしないよう対象から外す
---       （critical3_check.sql の「暴落中の商品」で一覧できる）。
+--       （critical3_check.sql の「暴落中の商品」で一覧できる）。そうした品は、暴落を片付けたあと（再表示→暴落解除）に
+--       商品管理で保存し直すと定価で固定される（変動オフの品は保存で定価固定。backup 表が残るので up の流し直しでは拾わない）。
 -- 修復値: min_price = max_price = current_price = base_price（price_step_up/down は変えない）。
 -- 可逆: 変更前の min/max/current を backup 表へ退避。冪等（CREATE ... IF NOT EXISTS で初回退避を保持。UPDATE も冪等）。
 -- 流し方: 本番手順どおり psql -v ON_ERROR_STOP=1 で流す。このファイル自身でも ON_ERROR_STOP を有効にしている
