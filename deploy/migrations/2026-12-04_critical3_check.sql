@@ -18,12 +18,21 @@ SELECT '② 参考: その他の不変条件くずれ' AS check_name, count(*) A
    AND cash_amount + card_amount + emoney_amount <> total_amount - gift_cert_amount
    AND NOT (gift_cert_amount = total_amount AND cash_amount + card_amount + emoney_amount = total_amount);
 
--- ③ 変動オフなのに定価で固定されていないドリンク（→ 2026-12-04_engine_off_fixed_price_up.sql の対象）
+-- ③ 変動オフなのに定価で固定されていないドリンク（→ 2026-12-04_engine_off_fixed_price_up.sql の対象。
+--    ただし is_crashed の行は up の対象外＝暴落の解除後に改めて確認する）
 SELECT '③ 変動オフで定価固定でない' AS check_name, id, name, is_active, is_crashed,
        base_price::int, current_price::int, min_price::int, max_price::int
   FROM menu_items
  WHERE engine_enabled = FALSE AND is_drink = TRUE AND price_editable = FALSE AND base_price > 0
-   AND (current_price <> base_price OR min_price <> max_price)
+   AND (min_price <> base_price OR max_price <> base_price OR current_price <> base_price)
+ ORDER BY id;
+
+-- ③ 参考: 暴落中のまま残っている商品。有効な品があれば暴落の最中＝③の修復マイグレーションは中止される。
+--    非表示で残っている品は解除処理（有効な品のみ）の対象外なので、残っていれば別途調べる
+SELECT '③ 参考: 暴落中の商品' AS check_name, id, name, is_active, engine_enabled,
+       base_price::int, current_price::int, min_price::int, max_price::int
+  FROM menu_items
+ WHERE is_crashed
  ORDER BY id;
 
 -- ③ 変動オンなのに下限＝上限（帯が無い）ドリンク。緊急の価格固定（DB 直接操作）と見分けられないので、

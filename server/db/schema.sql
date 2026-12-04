@@ -75,6 +75,8 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS charge_amount       NUMERIC(10,2) NO
 
 -- 分割会計（複数支払い方法）: 方法ごとの金額。不変条件 cash+card+emoney = total_amount。
 -- payment_method は代表値（単一なら方法名、分割なら 'split'）として残す。
+-- 2026-12-04 注記: 金券（非現金）を差し引く現在の不変条件は cash+card+emoney = total_amount − gift_cert_amount
+-- （上の「= total_amount」は導入時の記述）。釣りありで金券＞総額のときは代表方法の列が負（払い出す釣り）になる。
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS cash_amount   NUMERIC(10,2) NOT NULL DEFAULT 0;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_amount   NUMERIC(10,2) NOT NULL DEFAULT 0;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS emoney_amount NUMERIC(10,2) NOT NULL DEFAULT 0;

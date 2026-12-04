@@ -20,6 +20,7 @@ let _manualCrashTimer = null;
 // ロック/非ドリンク/時価(price_editable)/engine_off は固定価格(min=max=current=base＝常に定価・markup非適用)。
 // ※旧 Phase6版(effectiveSoftFloor/anchorP6/maxP6)は pricingModel に DEPRECATED 残置(rollback用)。
 // 2026-12-04（重大③）: engineEnabled（engine_enabled）を受け取る。省略時は true（変動オン）＝従来の呼び出しと同じ結果。
+// 旧: function computeLadder(base, cost, { locked, isDrink, priceEditable }) {
 function computeLadder(base, cost, { locked, isDrink, priceEditable, engineEnabled = true }) {
   const variable = isDrink && !priceEditable && !locked;
   const step = pm.gridStep(base);
@@ -735,6 +736,7 @@ router.patch('/:id', async (req, res, next) => {
       `SELECT m.id, m.min_price::float AS min_price, m.max_price::float AS max_price, m.is_crashed,
          m.base_price::float AS base_price, m.current_price::float AS current_price,
          m.is_drink, m.price_editable, m.engine_enabled,
+         m.is_active, -- 2026-12-04: 再表示（無効→有効）の判定に使う
          COALESCE((SELECT SUM(r.usage_quantity * i.cost_per_purchase_unit / NULLIF(i.purchase_quantity, 0))
            FROM recipes r JOIN ingredients i ON r.ingredient_id = i.id WHERE r.menu_item_id = m.id), 0)::float AS cost
        FROM menu_items m WHERE m.id = $1`, [req.params.id]);
@@ -797,7 +799,11 @@ router.patch('/:id', async (req, res, next) => {
       const pricingInputsChanged = (base_price !== undefined && Number(base_price) !== existing[0].base_price)
         || engineToggled || req.body.price_locked !== undefined
         || Boolean(isDrinkEff) !== Boolean(existing[0].is_drink)
-        || Boolean(priceEditableEff) !== Boolean(existing[0].price_editable);
+        || Boolean(priceEditableEff) !== Boolean(existing[0].price_editable)
+        // 2026-12-04（レビュー指摘）: 再表示（無効→有効）も前提の変化として中心へ戻す。寄り付き（doMarketOpen）は
+        // 有効な品だけを中心へ戻すため、無効のあいだに寄り付きを挟むと、前の営業日の段のまま戻ってしまう。
+        // 修正前は保存のたびに中心へ戻っていたので、再表示の扱いは従来と同じ（同じ夜に一時的に隠して戻した品も中心から）。
+        || (is_active !== undefined && Boolean(is_active) && !existing[0].is_active);
       const nextCurrent = pricingInputsChanged
         ? L.current
         : Math.min(L.max, Math.max(L.min, existing[0].current_price));
@@ -808,6 +814,8 @@ router.patch('/:id', async (req, res, next) => {
     // 2026-12-04（重大③・レビュー指摘）: 暴落中に変動フラグを切り替えたときは、帯（下限・上限・呼値）だけ作り直し、
     // 現在価格（暴落価格）は触らない。解除時に performManualCrashReset が「下限＝上限なら定価」へ戻す（オフ→定価固定）、
     // 帯があれば暴落前の段へ戻す（オン）。従来は暴落中の切替で帯が残り、オフにしても解除後に定価×1.1 の段へ戻っていた。
+    // 暴落中にオフ→オンにした品は、暴落前の価格＝定価の段（中心より下）から始まり、次の寄り付きで中心へ戻る
+    // （平常時の切替は中心から。まれな操作なので許容。2026-12-04 実装後レビューで確認）。
     if (engineToggled && existing[0].is_crashed && !ladderUpdated) {
       const Lc = computeLadder(
         base_price !== undefined ? Number(base_price) : existing[0].base_price,

@@ -19,6 +19,9 @@
 --    WHERE status = 'paid' AND total_amount > 0 AND gift_cert_amount = total_amount
 --      AND cash_amount + card_amount + emoney_amount = total_amount
 --    ORDER BY id;
+-- 流し方: 本番手順どおり psql -v ON_ERROR_STOP=1 で流す（このファイル自身でも有効にしている）。
+\set ON_ERROR_STOP on
+
 CREATE TABLE IF NOT EXISTS orders_giftfull_method_backup AS
   SELECT id, cash_amount, card_amount, emoney_amount
   FROM orders
