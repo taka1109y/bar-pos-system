@@ -19,9 +19,13 @@ let _manualCrashTimer = null;
 // max=ceiling(n=+10)、current=pricing_base(n=0＝寄り付き位置)。
 // ロック/非ドリンク/時価(price_editable)/engine_off は固定価格(min=max=current=base＝常に定価・markup非適用)。
 // ※旧 Phase6版(effectiveSoftFloor/anchorP6/maxP6)は pricingModel に DEPRECATED 残置(rollback用)。
-function computeLadder(base, cost, { locked, isDrink, priceEditable }) {
+// 2026-12-04（重大③）: engineEnabled（engine_enabled）を受け取る。省略時は true（変動オン）＝従来の呼び出しと同じ結果。
+function computeLadder(base, cost, { locked, isDrink, priceEditable, engineEnabled = true }) {
   const variable = isDrink && !priceEditable && !locked;
   const step = pm.gridStep(base);
+  // 2026-12-04（重大③）: engine_off（自動変動オフ）は常に定価で固定する（上のコメントの仕様どおり。markup 非適用）。
+  // 以前は engine_enabled を見ておらず、変動オフで作成・切替したドリンクが中心（定価×1.1）・帯付きで登録されていた。
+  if (!engineEnabled) return { min: base, max: base, step, current: base };
   if (!variable) {
     // 固定価格は常に定価(base)。markup 非適用。
     return { min: base, max: base, step, current: base };
@@ -400,8 +404,12 @@ router.post('/', async (req, res, next) => {
     }
     // Phase4/5: min/max/段(呼値)は基準価格から自動計算（手動入力は無視）。
     // ロック(price_locked)/非ドリンク/時価は固定価格(min=max)。原価は作成時0（レシピは後付け）。
+    // 2026-12-04（重大③）: 変動フラグ（未指定はオン）を帯の計算より先に決め、変動オフは定価で固定して登録する
+    // （下の Phase6-5 のフラグ保存と同じ判定）。
+    const engOnCreate = req.body.engine_enabled !== undefined ? Boolean(req.body.engine_enabled) : true;
     const ladder = computeLadder(Number(base_price), 0, {
       locked: Boolean(req.body.price_locked), isDrink: is_drink, priceEditable: price_editable,
+      engineEnabled: engOnCreate,
     });
     const minP = ladder.min, maxP = ladder.max, stepUp = ladder.step, stepDn = ladder.step, curP = ladder.current;
     // 質問が無い商品は複数選択/数量指定フラグを強制的に false にする
@@ -757,21 +765,50 @@ router.patch('/:id', async (req, res, next) => {
     // 食品/時価/ロックは固定価格(min=max)。手動 min/max/step 入力は使わない。
     let followedCurrentPrice = null; // 計装(1-1): 追従で更新した current_price（price_events記録用）
     let ladderUpdated = false;
-    const recompute = base_price !== undefined || req.body.price_locked !== undefined;
+    // 2026-12-04（重大③）: 変動フラグの実効値（未指定なら既存値）と、今回の保存で切り替わるか。
+    const engineEff = req.body.engine_enabled !== undefined ? Boolean(req.body.engine_enabled) : Boolean(existing[0].engine_enabled);
+    const engineToggled = engineEff !== Boolean(existing[0].engine_enabled);
+    // 2026-12-04（重大③）: 変動フラグの切替でも再計算する（オフ＝定価固定／オン＝帯を作る）。
+    // 旧: base_price !== undefined || req.body.price_locked !== undefined（定価を付けずにオフにすると帯が残っていた）
+    const recompute = base_price !== undefined || req.body.price_locked !== undefined || engineToggled;
     if (recompute && !existing[0].is_crashed) {
       const newBase = base_price !== undefined ? Number(base_price) : existing[0].base_price;
       const isDrinkEff = is_drink !== undefined ? Boolean(is_drink) : existing[0].is_drink;
       const priceEditableEff = price_editable !== undefined ? Boolean(price_editable) : existing[0].price_editable;
+      // 2026-12-04（重大③）: オフ→オンの切替では「下限＝上限」をロック扱いしない。変動オフの品は下限＝上限＝定価で
+      // 保存されているため、旧推定のままだとオンにしても帯が作られなかった。
+      // 旧: : (existing[0].min_price === existing[0].max_price);
       const locked = req.body.price_locked !== undefined
         ? Boolean(req.body.price_locked)
-        : (existing[0].min_price === existing[0].max_price);
-      const L = computeLadder(newBase, existing[0].cost || 0, { locked, isDrink: isDrinkEff, priceEditable: priceEditableEff });
+        : ((engineToggled && engineEff) ? false : (existing[0].min_price === existing[0].max_price));
+      // 2026-12-04（重大③）: 変動フラグを渡す（オフなら定価固定）。
+      // 旧: computeLadder(newBase, existing[0].cost || 0, { locked, isDrink: isDrinkEff, priceEditable: priceEditableEff })
+      const L = computeLadder(newBase, existing[0].cost || 0, { locked, isDrink: isDrinkEff, priceEditable: priceEditableEff, engineEnabled: engineEff });
       updates.push(`min_price = $${idx++}`);       values.push(L.min);
       updates.push(`max_price = $${idx++}`);       values.push(L.max);
       updates.push(`price_step_up = $${idx++}`);   values.push(L.step);
       updates.push(`price_step_down = $${idx++}`); values.push(L.step);
       updates.push(`current_price = $${idx++}`);   values.push(L.current);
       followedCurrentPrice = L.current;
+      ladderUpdated = true;
+    }
+    // 2026-12-04（重大③・レビュー指摘）: 暴落中に変動フラグを切り替えたときは、帯（下限・上限・呼値）だけ作り直し、
+    // 現在価格（暴落価格）は触らない。解除時に performManualCrashReset が「下限＝上限なら定価」へ戻す（オフ→定価固定）、
+    // 帯があれば暴落前の段へ戻す（オン）。従来は暴落中の切替で帯が残り、オフにしても解除後に定価×1.1 の段へ戻っていた。
+    if (engineToggled && existing[0].is_crashed && !ladderUpdated) {
+      const Lc = computeLadder(
+        base_price !== undefined ? Number(base_price) : existing[0].base_price,
+        existing[0].cost || 0,
+        {
+          locked: req.body.price_locked !== undefined ? Boolean(req.body.price_locked) : false,
+          isDrink: is_drink !== undefined ? Boolean(is_drink) : existing[0].is_drink,
+          priceEditable: price_editable !== undefined ? Boolean(price_editable) : existing[0].price_editable,
+          engineEnabled: engineEff,
+        });
+      updates.push(`min_price = $${idx++}`);       values.push(Lc.min);
+      updates.push(`max_price = $${idx++}`);       values.push(Lc.max);
+      updates.push(`price_step_up = $${idx++}`);   values.push(Lc.step);
+      updates.push(`price_step_down = $${idx++}`); values.push(Lc.step);
       ladderUpdated = true;
     }
     // 後方互換: 再計算しない場合のみ従来の手動 min/max/step を受ける
@@ -878,3 +915,5 @@ router.delete('/:id', async (req, res, next) => {
 
 module.exports = router;
 module.exports.startCrashWatcher = startCrashWatcher;
+// 2026-12-04: 帯の計算をユニットテスト（menu.ladder.test.js）から呼べるよう公開（動作は変えない）
+module.exports.computeLadder = computeLadder;
