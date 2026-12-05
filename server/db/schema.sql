@@ -81,6 +81,11 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS cash_amount   NUMERIC(10,2) NOT NULL
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_amount   NUMERIC(10,2) NOT NULL DEFAULT 0;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS emoney_amount NUMERIC(10,2) NOT NULL DEFAULT 0;
 
+-- 常連客の名前（任意・前後の空白を除いて20文字まで・空なら NULL）。レジ画面で卓を開くとき（人数選択）に入力し、
+-- 卓カードと伝票画面のヘッダに出す。名前は伝票ごと（テーブル変更では伝票ごと移り、テーブル合算では「合算先・合算元」とつなぐ）。
+-- 会計後も行に残る（画面には出さない）。可逆: deploy/migrations/2026-12-04_order_customer_name_down.sql
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
+
 -- 既存の会計済みオーダーを方法別金額へバックフィル（冪等: 3カラムが全て0のときのみ実行）。
 -- バックフィル後は非0になり再実行されない。新規オーダーは payments.js が直接3カラムを埋める。
 UPDATE orders

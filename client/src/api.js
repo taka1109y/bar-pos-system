@@ -63,11 +63,15 @@ export const api = {
   // Orders
   getOpenOrders: () => req('/orders/open'),
   getOrderByTable: (tableId) => req(`/orders/table/${tableId}`),
-  createOrder: (tableId, guestCount = 1) => req('/orders', { method: 'POST', body: JSON.stringify({ table_id: tableId, guest_count: guestCount }) }),
+  // 常連客の名前（任意）も送る。空なら送らない（承認済みの置き換え）。置き換える前の行:
+  // 旧: createOrder: (tableId, guestCount = 1) => req('/orders', { method: 'POST', body: JSON.stringify({ table_id: tableId, guest_count: guestCount }) }),
+  createOrder: (tableId, guestCount = 1, customerName) => req('/orders', { method: 'POST', body: JSON.stringify({ table_id: tableId, guest_count: guestCount, customer_name: customerName || undefined }) }),
   addOrderItem: (orderId, data) => req(`/orders/${orderId}/items`, { method: 'POST', body: JSON.stringify(data) }),
   updateOrderItem: (orderId, itemId, data) => req(`/orders/${orderId}/items/${itemId}`, { method: 'PATCH', body: JSON.stringify(data) }),
   deleteOrderItem: (orderId, itemId) => req(`/orders/${orderId}/items/${itemId}`, { method: 'DELETE' }),
   updateGuestCount: (orderId, guestCount) => req(`/orders/${orderId}/guest-count`, { method: 'PATCH', body: JSON.stringify({ guest_count: guestCount }) }),
+  // 常連客の名前を入れる・直す・消す（null・空文字で消す）
+  updateCustomerName: (orderId, customerName) => req(`/orders/${orderId}/customer-name`, { method: 'PATCH', body: JSON.stringify({ customer_name: customerName }) }),
   updateOrderTable: (orderId, tableId) => req(`/orders/${orderId}/table`, { method: 'PATCH', body: JSON.stringify({ table_id: tableId }) }),
   mergeOrders: (orderId, sourceTableId) => req(`/orders/${orderId}/merge`, { method: 'POST', body: JSON.stringify({ source_table_id: sourceTableId }) }),
   cancelEmptyOrder: (orderId) => req(`/orders/${orderId}`, { method: 'DELETE' }),

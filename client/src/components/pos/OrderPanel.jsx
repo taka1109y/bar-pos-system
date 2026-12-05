@@ -62,6 +62,57 @@ function GuestCountModal({ currentCount, onSelect, onClose, isPending }) {
   );
 }
 
+// ── 常連客の名前の編集モーダル ────────────────────────────
+// 保存（空で保存すると名前を消すのと同じ）・名前を消す（名前があるときだけ）・閉じる
+function CustomerNameModal({ currentName, onSave, onClose, isPending }) {
+  const [value, setValue] = useState(currentName ?? '');
+  // 確定キーで保存する。日本語変換の確定（isComposing・keyCode 229）では保存しない
+  const handleKeyDown = (e) => {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (!isPending) onSave(value);
+  };
+  return (
+    <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center z-50 fade-in">
+      <div className="bg-surface rounded-xl p-5 w-72 shadow-xl border border-line">
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-sm font-bold text-heading">お名前</h3>
+          <button onClick={onClose} aria-label="閉じる"
+            className="w-7 h-7 flex items-center justify-center rounded-lg text-faint hover:bg-surface-sunken transition-colors">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+        <label className="block leading-normal">
+          <span className="block text-xs font-bold text-muted mb-1">お名前（20文字まで）</span>
+          <input
+            type="text" maxLength={20} autoFocus autoComplete="off"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="常連さんの名前"
+            className="w-full bg-surface border border-line-strong rounded-lg px-3 py-2 text-heading text-base focus:outline-none focus:ring-2 focus:ring-primary-500/50 focus:border-primary-500 caret-primary-500"
+          />
+        </label>
+        <div className="flex gap-2 mt-4">
+          {currentName && (
+            <button onClick={() => onSave('')} disabled={isPending}
+              className="flex-1 py-2.5 bg-surface-sunken hover:bg-surface-hover text-body text-sm font-medium rounded-lg transition-colors disabled:opacity-50">
+              名前を消す
+            </button>
+          )}
+          <button onClick={() => onSave(value)} disabled={isPending}
+            className="flex-1 py-2.5 bg-primary-500 hover:bg-primary-700 text-white text-sm font-bold rounded-lg transition-colors disabled:opacity-50">
+            保存
+          </button>
+        </div>
+        {isPending && <p className="text-xs text-faint text-center mt-3">更新中...</p>}
+      </div>
+    </div>
+  );
+}
+
 function TableMoveModal({ currentTableId, tables, openOrders, onSelect, onClose, isPending }) {
   const occupiedIds = new Set(openOrders.map((o) => o.table_id));
   const available = tables.filter((t) => t.id !== currentTableId && !occupiedIds.has(t.id));
@@ -158,6 +209,9 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
   const [showMergeModal, setShowMergeModal] = useState(false);
   const [priceEditItem,  setPriceEditItem]  = useState(null);
   const [choiceItem,     setChoiceItem]     = useState(null);
+  // 常連客の名前: 空席画面で入力途中の名前（卓ごと。下で卓の切り替え・伝票の作成のときに捨てる）と、名前の編集画面の表示
+  const [nameDraft,      setNameDraft]      = useState({ tableId: table.id, value: '' });
+  const [showNameModal,  setShowNameModal]  = useState(false);
 
   // 深夜境界（例22:00）をまたいでも合計金額を追従させるための1分ごとの再レンダー
   const [, setMinuteTick] = useState(0);
@@ -176,6 +230,22 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
   // 暴落中カードの残り時間表示用(crash_ends_at)
   const { data: sysSettings } = useQuery({ queryKey: ['system-settings'], queryFn: api.getSystemSettings, staleTime: 60_000 });
 
+  // 入力途中の名前は、卓が変わったとき・この卓に伝票ができたときに捨てる。
+  // 伝票画面は卓を切り替えても同じ部品が使い回される（POSPage の OrderPanel に key が無い）ので、
+  // 前の卓や前のお客の名前が次の伝票に付かないようにする（描画中に前回と比べて直す、React の推奨パターン）
+  if (nameDraft.tableId !== table.id || (order && nameDraft.value !== '')) {
+    if (nameDraft.tableId !== table.id) setShowNameModal(false);
+    setNameDraft({ tableId: table.id, value: '' });
+  }
+  const customerName = nameDraft.tableId === table.id && !order ? nameDraft.value : '';
+  const setCustomerName = (value) => setNameDraft({ tableId: table.id, value });
+  // 名前欄の確定キー: 日本語変換の確定（isComposing・keyCode 229）は無視し、それ以外はキーボードを閉じるだけ（伝票は作らない）
+  const handleNameKeyDown = (e) => {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    e.currentTarget.blur();
+  };
+
   // 会計モーダル表示中フラグ(自端末の会計時に「他端末で会計済み」を誤表示しないため)
   const showPaymentRef = useRef(false);
 
@@ -192,6 +262,9 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
           charge_amount: data.chargeAmount ?? old?.charge_amount,
           charge_per_person: data.chargePerPerson ?? old?.charge_per_person,
           guest_count: data.guestCount ?? old?.guest_count,
+          // 常連客の名前は、名前が変わる配信（名前の変更・合算）にだけ入っている。キーが無い配信では手元の値を保つ
+          // （null は「名前を消した」なので、?? で古い名前に戻さない）
+          ...('customerName' in data ? { customer_name: data.customerName } : {}),
         }));
       }
     };
@@ -229,7 +302,9 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
   useEffect(() => { if (order) lastOrderRef.current = order; }, [order]);
 
   const openOrderMutation = useMutation({
-    mutationFn: (guestCount) => api.createOrder(table.id, guestCount ?? 1),
+    // 常連客の名前（任意）も一緒に送る（承認済みの置き換え）。置き換える前の行:
+    // 旧: mutationFn: (guestCount) => api.createOrder(table.id, guestCount ?? 1),
+    mutationFn: (guestCount) => api.createOrder(table.id, guestCount ?? 1, customerName),
     onError: toastErr,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: orderKey }),
   });
@@ -256,6 +331,17 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: orderKey });
       setShowGuestModal(false);
+    },
+  });
+
+  // 常連客の名前を入れる・直す・消す（ヘッダの名前から）。失敗したら通知を出し、編集画面は開いたままにする
+  const updateCustomerNameMutation = useMutation({
+    mutationFn: (name) => api.updateCustomerName(order.id, name),
+    onError: toastErr,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: orderKey });
+      queryClient.invalidateQueries({ queryKey: ['orders-open'] });
+      setShowNameModal(false);
     },
   });
 
@@ -441,6 +527,22 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
             <p className="text-xs text-faint">人数に応じたチャージが設定されます</p>
           </div>
 
+          {/* 常連客の名前（任意）。自動でフォーカスしない（タブレットのキーボードが人数ボタンを隠すため） */}
+          <label className="block w-full leading-normal">
+            <span className="block text-xs font-bold text-muted mb-1">お名前（任意・20文字まで）</span>
+            <input
+              type="text"
+              maxLength={20}
+              value={customerName}
+              onChange={(e) => setCustomerName(e.target.value)}
+              onKeyDown={handleNameKeyDown}
+              placeholder="常連さんの名前"
+              autoComplete="off"
+              disabled={openOrderMutation.isPending}
+              className="w-full bg-surface border border-line-strong rounded-lg px-3 py-2 text-heading text-base focus:outline-none focus:ring-2 focus:ring-primary-500/50 focus:border-primary-500 caret-primary-500 disabled:opacity-50"
+            />
+          </label>
+
           <div className="w-full">
             <GuestCountPicker onSelect={handleSelectGuests} disabled={openOrderMutation.isPending} />
           </div>
@@ -463,6 +565,23 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
       <div className="flex items-center justify-between px-5 py-4 border-b border-line bg-surface-sunken flex-shrink-0">
         <div>
           <h2 className="font-bold text-heading">{table.name}</h2>
+          {/* 常連客の名前（卓名の下）。押すと名前の編集画面。
+              横幅は卓名の列に合わせる（w-0 min-w-full: 名前が長くても列を広げない。広げると右のボタンがパネルの外へ押し出され、×が押せなくなる）。
+              長い名前は内側の span で … に切る（全体は編集画面と卓カードで見られる）。
+              この画面は padding が効かず卓名が2行に折り返すことが多いので、名前の1行ぶん（約16px）ヘッダが高くなる。
+              文字が小さいので押せる範囲は after 疑似要素で上下にだけ広げる（左右に広げると隣の「人数変更」の左端を奪う） */}
+          {order && (
+            <button
+              type="button"
+              onClick={() => setShowNameModal(true)}
+              aria-label={order.customer_name ? `お名前を変更（${order.customer_name}）` : 'お名前を入れる'}
+              className={`relative block w-0 min-w-full text-left text-xs cursor-pointer hover:underline after:absolute after:inset-x-0 after:-inset-y-1.5 after:content-[''] ${
+                order.customer_name ? 'font-semibold text-body' : 'text-faint'
+              }`}
+            >
+              <span className="block truncate">{order.customer_name || '＋名前'}</span>
+            </button>
+          )}
         </div>
         <div className="flex items-center gap-2">
           {order && (
@@ -529,6 +648,16 @@ export default function OrderPanel({ table, menuItems, categories, subcategories
           </button>
         </div>
       </div>
+
+      {/* 常連客の名前の編集モーダル */}
+      {showNameModal && order && (
+        <CustomerNameModal
+          currentName={order.customer_name}
+          onSave={(name) => updateCustomerNameMutation.mutate(name)}
+          onClose={() => setShowNameModal(false)}
+          isPending={updateCustomerNameMutation.isPending}
+        />
+      )}
 
       {/* 人数変更モーダル */}
       {showGuestModal && (

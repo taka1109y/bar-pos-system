@@ -6,6 +6,7 @@ const { triggerTick, runSeesaw } = require('../services/pricingEngine');
 const { parsePayParams, settleOrderTx } = require('../services/paymentCore');
 const { nowInTZ, isHourInRange } = require('../utils/time');
 const { clampInt } = require('../utils/validate');
+const { normalizeCustomerName, mergeCustomerNames } = require('../utils/customerName');
 const logger = require('../utils/logger');
 
 // 1テーブルあたりの人数上限。charge_amount = 単価 × 人数 が
@@ -18,6 +19,7 @@ async function getOrderWithItems(orderId) {
        total_amount::float, discount_amount::float, tax_rate::float, tax_amount::float,
        late_night_rate::float, late_night_amount::float,
        guest_count, charge_per_person::float, charge_amount::float,
+       customer_name,
        receipt_type, original_order_id
      FROM orders WHERE id = $1`,
     [orderId]
@@ -52,6 +54,7 @@ router.get('/open', async (_req, res, next) => {
   try {
     const { rows } = await query(
       `SELECT id, table_id, total_amount::float, opened_at, guest_count,
+              customer_name,
               charge_per_person::float, charge_amount::float
        FROM orders
        WHERE status = 'open'
@@ -73,6 +76,7 @@ router.get('/table/:tableId', async (req, res, next) => {
               tax_rate::float, tax_amount::float,
               late_night_rate::float, late_night_amount::float,
               guest_count, charge_per_person::float, charge_amount::float,
+              customer_name,
               receipt_type, original_order_id
        FROM orders
        WHERE table_id = $1 AND status = 'open'
@@ -119,6 +123,10 @@ function resolveCharge(slots, guestCount) {
 router.post('/', async (req, res, next) => {
   try {
     const { table_id, guest_count = 1 } = req.body;
+    // 常連客の名前（任意・20文字まで）。不正なら 400 を返し、伝票は作らない
+    let customerName;
+    try { customerName = normalizeCustomerName(req.body.customer_name); }
+    catch (e) { if (e && e.status) return res.status(e.status).json({ error: e.error }); throw e; }
     if (!table_id) return res.status(400).json({ error: 'table_id is required' });
 
     // 赤伝票は席を使わない会計書類なので卓の占有判定から除外する
@@ -147,9 +155,13 @@ router.post('/', async (req, res, next) => {
       : { charge_per_person: 0, charge_amount: 0 };
 
     const { rows } = await query(
-      `INSERT INTO orders (table_id, guest_count, charge_per_person, charge_amount)
-       VALUES ($1, $2, $3, $4) RETURNING id`,
-      [table_id, guestCountNum, charge_per_person, charge_amount]
+      // 常連客の名前（customer_name）も保存する（承認済みの置き換え）。置き換える前の3行:
+      // 旧: `INSERT INTO orders (table_id, guest_count, charge_per_person, charge_amount)
+      // 旧:  VALUES ($1, $2, $3, $4) RETURNING id`,
+      // 旧: [table_id, guestCountNum, charge_per_person, charge_amount]
+      `INSERT INTO orders (table_id, guest_count, charge_per_person, charge_amount, customer_name)
+       VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+      [table_id, guestCountNum, charge_per_person, charge_amount, customerName]
     );
     await query(`UPDATE tables SET status = 'occupied' WHERE id = $1`, [table_id]);
     broadcast('table:status_changed', { tableId: Number(table_id), status: 'occupied' });
@@ -610,6 +622,48 @@ router.patch('/:id/guest-count', async (req, res, next) => {
   }
 });
 
+// PATCH /api/orders/:id/customer-name — 常連客の名前を入れる・直す・消す（null・空文字で消す）
+// 対象は開いている通常の伝票だけ。不正な id・存在しない伝票・会計済みや赤伝票は 404
+router.patch('/:id/customer-name', async (req, res, next) => {
+  try {
+    const NOT_FOUND = { error: '開いている伝票が見つかりません' };
+    // orders.id は INTEGER。数字以外や範囲外の id を DB へ渡すと 500 になるので、ここで 404 にする
+    const id = /^\d+$/.test(req.params.id) ? Number(req.params.id) : NaN;
+    if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) return res.status(404).json(NOT_FOUND);
+
+    let customerName;
+    try { customerName = normalizeCustomerName(req.body.customer_name); }
+    catch (e) { if (e && e.status) return res.status(e.status).json({ error: e.error }); throw e; }
+
+    // 1文の UPDATE で status を条件にするので、会計と同時に来ても会計済みの伝票は書き換えない
+    const { rows } = await query(
+      `UPDATE orders SET customer_name = $1
+       WHERE id = $2 AND status = 'open'
+         AND (receipt_type = 'normal' OR receipt_type IS NULL)
+       RETURNING id, table_id`,
+      [customerName, id]
+    );
+    if (!rows[0]) return res.status(404).json(NOT_FOUND);
+
+    const updated = await getOrderWithItems(rows[0].id);
+    broadcastToRoom(`table:${rows[0].table_id}`, 'order:updated', {
+      tableId: rows[0].table_id,
+      orderId: updated.id,
+      items: updated.items,
+      total: updated.total_amount,
+      chargeAmount: updated.charge_amount,
+      chargePerPerson: updated.charge_per_person,
+      guestCount: updated.guest_count,
+      customerName: updated.customer_name,
+    });
+    broadcast('orders:changed', { tableId: rows[0].table_id });
+
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // PATCH /api/orders/:id/table — テーブル移動（開いている注文を別の空きテーブルへ移す）
 router.patch('/:id/table', async (req, res, next) => {
   const client = await pool.connect();
@@ -767,6 +821,18 @@ router.post('/:id/merge', async (req, res, next) => {
       [newGuestCount, newChargeAmount, target.id]
     );
 
+    // 常連客の名前をつなぐ（合算先を基本に、合算先が空なら合算元、両方あれば「合算先・合算元」。20文字まで）。
+    // 上の2つの SELECT は置き換えずに、名前だけを読み直す（2行とも上の FOR UPDATE でロック済み）
+    const { rows: nameRows } = await client.query(
+      'SELECT id, customer_name FROM orders WHERE id = $1 OR id = $2',
+      [target.id, source.id]
+    );
+    const nameOf = (orderId) => nameRows.find((r) => r.id === orderId)?.customer_name ?? null;
+    await client.query(
+      'UPDATE orders SET customer_name = $1 WHERE id = $2',
+      [mergeCustomerNames(nameOf(target.id), nameOf(source.id)), target.id]
+    );
+
     // Bの注文を削除（明細は移動済みで空）
     await client.query('DELETE FROM orders WHERE id = $1', [source.id]);
 
@@ -794,6 +860,7 @@ router.post('/:id/merge', async (req, res, next) => {
       chargeAmount: updated.charge_amount,
       chargePerPerson: updated.charge_per_person,
       guestCount: updated.guest_count,
+      customerName: updated.customer_name, // 合算で名前が変わり得るので含める
     });
     broadcast('orders:changed', { tableId: target.table_id });
 
