@@ -50,8 +50,10 @@ class FakeRunner:
         reply = best[1]
         return reply(argv, kwargs) if callable(reply) else reply
 
-    def run(self, argv, *, timeout, input=None, stdin_path=None, env=None) -> Result:
-        return self._answer(argv, dict(timeout=timeout, input=input, stdin_path=stdin_path, env=env))
+    def run(self, argv, *, timeout, input=None, stdin_path=None, env=None,
+            clean_env=False) -> Result:
+        return self._answer(argv, dict(timeout=timeout, input=input, stdin_path=stdin_path, env=env,
+                                       clean_env=clean_env))
 
     def run_to_file(self, argv, dest, *, timeout, env=None) -> Result:
         res = self._answer(argv, dict(dest=dest, timeout=timeout, env=env))

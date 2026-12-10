@@ -90,6 +90,17 @@ class FoundationTest(unittest.TestCase):
         self.assertTrue(r.stdout.decode().startswith('bar-'))
         self.assertGreater(len(r.stdout.decode().strip()), 4)
 
+    def test_runner_clean_env(self):
+        # clean_env=True は渡した env だけで動かす（呼び出し元の環境変数を子へ漏らさない）
+        code = 'import os;print(os.environ.get("BARSTANDBY_TEST_LEAK"), os.environ.get("BARSTANDBY_KEEP"))'
+        with mock.patch.dict(os.environ, {'BARSTANDBY_TEST_LEAK': '1'}):
+            clean = Runner().run([sys.executable, '-c', code], timeout=10, clean_env=True,
+                                 env={'PATH': os.environ['PATH'], 'BARSTANDBY_KEEP': '1'})
+            inherit = Runner().run([sys.executable, '-c', code], timeout=10,
+                                   env={'BARSTANDBY_KEEP': '1'})
+        self.assertEqual(clean.stdout.decode().strip(), 'None 1')
+        self.assertEqual(inherit.stdout.decode().strip(), '1 1')
+
     def test_runner_run_to_file(self):
         dest = self.tmp / 'out.bin'
         r = Runner().run_to_file(['sh', '-c', 'echo hi; echo err >&2'], dest, timeout=5)

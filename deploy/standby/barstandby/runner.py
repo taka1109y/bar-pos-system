@@ -12,22 +12,26 @@ class Result:
     stderr: bytes
 
 
-def _environ(env):
+def _environ(env, clean_env=False):
     # env は今の環境変数に足す・上書きする分（PATH などを失わないため）
     if env is None:
         return None
+    # clean_env のときは渡した env だけで動かす（秘密を扱う子へ余計な環境変数を渡さないため）
+    if clean_env:
+        return dict(env)
     merged = dict(os.environ)
     merged.update(env)
     return merged
 
 
 class Runner:
-    def run(self, argv, *, timeout, input=None, stdin_path=None, env=None) -> Result:
+    def run(self, argv, *, timeout, input=None, stdin_path=None, env=None,
+            clean_env: bool = False) -> Result:
         stdin_f = open(stdin_path, 'rb') if stdin_path is not None else None
         try:
             p = subprocess.run(
                 [str(a) for a in argv], capture_output=True, timeout=timeout,
-                input=None if stdin_f else input, stdin=stdin_f, env=_environ(env))
+                input=None if stdin_f else input, stdin=stdin_f, env=_environ(env, clean_env))
             return Result(p.returncode, p.stdout or b'', p.stderr or b'')
         except subprocess.TimeoutExpired as e:
             return Result(124, e.stdout or b'', e.stderr or b'')
