@@ -1,6 +1,7 @@
 """メニュー画像の差分。危ない名前は受け取らず、失敗しても手元の画像は壊さない。"""
 import importlib.machinery
 import importlib.util
+import json
 import os
 import stat
 import tempfile
@@ -155,9 +156,57 @@ class ImagesTest(unittest.TestCase):
                 self.assertEqual(t.calls, ['images-manifest'])
 
     def test_manifest_split_only_on_newline(self):
-        # U+2028 は splitlines() だと割れる。名前の一部として扱う
-        t = FakeTransport(manifest=[entry('a b.jpg', b'A', 1)], files={'a b.jpg': b'A'})
-        self.assertEqual(images.sync_images(self.cfg, t).fetched, ['a b.jpg'])
+        # 実機の bar-pos-export は ensure_ascii=False で出すので、生の U+2028 が stdout に来る。
+        # splitlines() だとここで割れて目録全体が壊れた扱いになる
+        weird = 'a\u2028b.jpg'
+
+        class Raw(FakeTransport):
+            def call(self, command, timeout=20):
+                self.calls.append(command)
+                lines = [json.dumps(m, ensure_ascii=False) for m in self.manifest]
+                return Result(0, ('\n'.join(lines) + '\n').encode('utf-8'), b'')
+        t = Raw(manifest=[entry(weird, b'A', 1), entry('b.jpg', b'B', 2)],
+                files={weird: b'A', 'b.jpg': b'B'})
+        out = images.sync_images(self.cfg, t)
+        self.assertEqual(out.fetched, [weird, 'b.jpg'])
+        self.assertEqual(out.failed, [])
+
+    def test_huge_numbers_are_broken_rows(self):
+        for field in ('mtime', 'size'):
+            with self.subTest(field=field):
+                row = {'name': 'a.jpg', 'size': 1, 'mtime': 1}
+                row[field] = 2 ** 40
+                t = FakeTransport(manifest=[entry('ok.jpg', b'x', 1), row], files={'ok.jpg': b'x'})
+                out = images.sync_images(self.cfg, t)
+                self.assertEqual((out.fetched, out.failed, out.rejected), ([], ['images-manifest'], []))
+                self.assertEqual(t.calls, ['images-manifest'])
+
+    def test_just_below_limit_is_accepted(self):
+        t = FakeTransport(manifest=[{'name': 'a.jpg', 'size': 1, 'mtime': 2 ** 40 - 1}],
+                          files={'a.jpg': b'x'})
+        out = images.sync_images(self.cfg, t)
+        self.assertEqual(out.fetched, ['a.jpg'])
+
+    def test_utime_overflow_is_a_failure_not_a_crash(self):
+        # 32ビット time_t の機械などで、上限の内側でも OverflowError になりうる
+        files = {'a.jpg': b'A', 'b.jpg': b'B'}
+        t = FakeTransport(manifest=[entry('a.jpg', b'A', 1), entry('b.jpg', b'B', 2)], files=files)
+        real = os.utime
+        state = {'n': 0}
+
+        def flaky(path, times):
+            state['n'] += 1
+            if state['n'] == 1:
+                raise OverflowError('too big')
+            return real(path, times)
+        os.utime = flaky
+        try:
+            out = images.sync_images(self.cfg, t)
+        finally:
+            os.utime = real
+        self.assertEqual(out.failed, ['a.jpg'])
+        self.assertEqual(out.fetched, ['b.jpg'])
+        self.assertEqual(list(self.cfg.incoming_dir.glob('*.part')), [])
 
 
 if __name__ == '__main__':

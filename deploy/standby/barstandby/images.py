@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from barstandby.names import safe_name
 
 
+_LIMIT = 2 ** 40
+
+
 @dataclass
 class ImagesOutcome:
     fetched: list[str]
@@ -16,7 +19,8 @@ class ImagesOutcome:
 
 def _is_count(v) -> bool:
     # bool は int の子だが、整数としては扱わない
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    # 上限は、乗っ取られたメイン機の巨大な値が utime などで OverflowError になるのを目録の時点で弾くため
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < _LIMIT
 
 
 def _parse_manifest(stdout: bytes) -> list[dict] | None:
@@ -80,7 +84,7 @@ def sync_images(cfg, transport) -> ImagesOutcome:
             os.chmod(part, 0o644)
             os.replace(part, final)
             os.utime(final, (e['mtime'], e['mtime']))
-        except OSError:
+        except (OSError, OverflowError):
             # 手元の古いファイルはそのまま残し、取りかけだけ消す
             try:
                 part.unlink(missing_ok=True)
