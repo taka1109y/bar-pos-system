@@ -128,12 +128,12 @@ sudo bar-pos-standby set-pin     # 4〜8桁の数字を2回聞かれる（画面
 ```
 sudo bar-pos-standby status
 ip -o -4 addr show dev eth0
-sudo ip addr del MAIN_IP/24 dev eth0     # MAIN_IP が表示され、status が standby のときだけ
+sudo ip addr del MAIN_IP/24 dev eth0     # MAIN_IP が表示され、status の mode が standby かつ failover_running が false のときだけ
 ```
 
 `eth0` と `/24` は、`standby.conf` の `interface`・`prefix_len` に合わせます。
 
-巻き戻しは、先に IP を外し、そのあとレジ（server・client）を止めます。巻き戻しの途中で止められると、レジが動いたまま残ることがあります。確かめて、残っていたら止めます（`/opt/bar-pos-system` は `standby.conf` の `repo_dir`、`bar-pos-system` は `compose_project`）。
+巻き戻しは、先に IP を外し、そのあとレジ（server・client）を止めます。巻き戻しの途中で止められると、レジが動いたまま残ることがあります。確かめて、残っていたら止めます。**止めるのは、`sudo bar-pos-standby status` で `mode` が `standby`、かつ `failover_running` が `false` のときだけです。** 本番中（`mode` が `active`）に止めると、予備機で営業中のレジが止まります。切り替えの最中（`failover_running` が `true`）に止めると、その切り替えが失敗します。（`/opt/bar-pos-system` は `standby.conf` の `repo_dir`、`bar-pos-system` は `compose_project`）。
 
 ```
 docker compose -p bar-pos-system --project-directory /opt/bar-pos-system ps
