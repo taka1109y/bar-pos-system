@@ -47,7 +47,7 @@ PROGRESS_DONE = {
                'at': '2026-12-10T21:06:40+09:00'}],
     'snapshot': {'name': 'n', 'taken_at': '2026-12-10T21:05:42+09:00'},
     'open_tables': [{'id': 1, 'name': 'カウンター1', 'guest_count': 2, 'total': 12345,
-                     'last_order': '2026-12-10T20:58:00+09:00'}],
+                     'last_order': '20:58'}],
 }
 
 
@@ -87,6 +87,7 @@ class PageStateTest(unittest.TestCase):
         self.assertEqual(p['message'], '予備機で営業中です（切り替え 21:06）')
         self.assertFalse(p['button'])
         self.assertIsNotNone(p['after'])
+        self.assertIsNone(p['snapshot_line'])  # 写し取りは止まっているので「確認中」とは出さない
 
     def test_active_without_since(self):
         p = page(mode='active', active=None)
@@ -98,6 +99,7 @@ class PageStateTest(unittest.TestCase):
         self.assertEqual((p['key'], p['button']), ('running', False))
         self.assertEqual(p['message'], '切り替えています…（ほかの画面は触らずに待ってください）')
         self.assertFalse(p['after']['done'])
+        self.assertIsNone(p['snapshot_line'])
 
     def test_running_needs_lock(self):
         prog = {'state': 'running', 'error': None, 'open_tables': [], 'snapshot': None,
@@ -166,7 +168,7 @@ class PageStateTest(unittest.TestCase):
             'レジ画面を開き直してください',
             '写しの時刻 12/10 21:05:42（この時刻より後の注文・会計は入っていない可能性があります）'])
         self.assertEqual(a['tables'], [{'name': 'カウンター1', 'guests': 2, 'total': 12345,
-                                        'last_order': '2026-12-10T20:58:00+09:00'}])
+                                        'last_order': '20:58'}])
         self.assertEqual([s['label'] for s in a['steps']],
                          ['メイン機がいないことを確かめる', 'Discord に知らせる'])
         self.assertEqual(a['steps'][0]['status'], 'ok')

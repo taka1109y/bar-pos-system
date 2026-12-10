@@ -142,7 +142,7 @@ def page_state(status, now, stale_minutes: int) -> dict:
     elif key == 'locked':
         hm = _lock_hm(_parse(status['pin_locked_until']))
     snap_line = None
-    snap = status.get('snapshot')
+    snap = status.get('snapshot') if key not in ('active', 'running') else None  # 写し取りは止まっている
     taken = _parse(snap.get('taken_at')) if isinstance(snap, dict) else None
     if taken is not None:
         n = max(0, int((now - taken).total_seconds() // 60))

@@ -91,6 +91,11 @@
     var n = Number(v);
     return isNaN(n) ? String(v) : '¥' + n.toLocaleString('en-US');
   }
+  function lastOrder(v) {
+    // 本物は 'HH:MM'（null もある）。ISO で来たら時刻部分、それ以外は空
+    if (typeof v === 'string' && /^\d\d:\d\d$/.test(v)) { return v; }
+    return hms(v);
+  }
   function hms(iso) {
     // 2026-12-10T21:06:40+09:00 の時刻部分をそのまま出す（JST で書かれている）
     return typeof iso === 'string' && iso.length >= 19 ? iso.slice(11, 19) : '';
@@ -126,7 +131,7 @@
       add(tr, 'td', t.name);
       add(tr, 'td', t.guests == null ? '' : t.guests + ' 名', 'num');
       add(tr, 'td', yen(t.total), 'num');
-      add(tr, 'td', hms(t.last_order));
+      add(tr, 'td', lastOrder(t.last_order));
     });
     tb.className = (a.tables || []).length ? '' : 'hidden';
     var ol = $('steps');
