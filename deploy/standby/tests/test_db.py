@@ -1,0 +1,198 @@
+"""予備機の DB 操作（db.py）と、写しを戻して確かめる処理（restorecheck.py）の単体テスト。"""
+import json
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+
+from barstandby import db, restorecheck, snapshots
+from barstandby.alerts import AlertBook
+from barstandby.runner import Result
+from barstandby.state import read_json
+from tests.helpers import FakeRunner, at, make_config
+
+T0 = at(2026, 12, 10, 21, 30)
+OK = Result(0, b'', b'')
+COUNTS = {'tables': 3, 'menu_items': 5, 'orders': 2, 'order_items': 4, 'system_settings': 6}
+
+
+def counts_reply(counts):
+    return Result(0, (json.dumps(counts) + '\n').encode(), b'')
+
+
+class DbFunctionsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = make_config(Path(tmp.name))
+
+    def test_recreate_uses_force_and_owner(self):
+        r = FakeRunner([(['docker'], OK)])
+        db.recreate_database(r, self.cfg, 'bardb_check')
+        self.assertEqual(r.calls[0][-1], 'DROP DATABASE IF EXISTS bardb_check WITH (FORCE)')
+        self.assertEqual(r.calls[1][-1], 'CREATE DATABASE bardb_check OWNER bar')
+        self.assertEqual(r.calls[0][:8], ['docker', 'exec', '-i', 'bar-pos-postgres', 'psql', '-U', 'bar', '-d'])
+        self.assertEqual(r.calls[0][8], 'postgres')
+
+    def test_recreate_rejects_bad_name(self):
+        r = FakeRunner([(['docker'], OK)])
+        with self.assertRaises(ValueError):
+            db.recreate_database(r, self.cfg, 'x; drop')
+        self.assertEqual(r.calls, [])
+
+    def test_recreate_rejects_bad_user(self):
+        import dataclasses
+        cfg = dataclasses.replace(self.cfg, db_user='bar; drop')
+        r = FakeRunner([(['docker'], OK)])
+        with self.assertRaises(ValueError):
+            db.recreate_database(r, cfg, 'bardb_check')
+        self.assertEqual(r.calls, [])
+
+    def test_recreate_failure_raises(self):
+        r = FakeRunner([(['docker'], Result(1, b'', b'boom'))])
+        with self.assertRaises(db.DbError):
+            db.recreate_database(r, self.cfg, 'bardb_check')
+
+    def test_restore_streams_file(self):
+        r = FakeRunner([(['docker'], OK)])
+        dump = Path('/x/a.dump')
+        db.restore_dump(r, self.cfg, dump, 'bardb_check')
+        self.assertEqual(r.calls[0][-1], '--exit-on-error')
+        self.assertEqual(r.kwargs[-1]['stdin_path'], dump)
+        self.assertEqual(r.kwargs[-1]['timeout'], 600)
+
+    def test_wait_ready_true_then_false(self):
+        r = FakeRunner([(['docker'], OK)])
+        self.assertTrue(db.wait_ready(r, self.cfg, sleep=lambda s: None))
+        r = FakeRunner([(['docker'], Result(2, b'', b''))])
+        self.assertFalse(db.wait_ready(r, self.cfg, timeout_s=6, sleep=lambda s: None))
+        self.assertLessEqual(len(r.calls), 4)
+
+    def test_table_counts_requires_all_keys(self):
+        r = FakeRunner([(['docker'], counts_reply(COUNTS))])
+        self.assertEqual(db.table_counts(r, self.cfg, 'x'), COUNTS)
+        r = FakeRunner([(['docker'], counts_reply({'tables': 1}))])
+        with self.assertRaises(db.DbError):
+            db.table_counts(r, self.cfg, 'x')
+        r = FakeRunner([(['docker'], Result(0, b'garbage', b''))])
+        with self.assertRaises(db.DbError):
+            db.table_counts(r, self.cfg, 'x')
+
+    def test_open_tables_and_version(self):
+        rows = [{'id': 1, 'name': 'A', 'guest_count': 2, 'total': 1500.0, 'last_order': '21:05'}]
+        r = FakeRunner([(['docker'], Result(0, json.dumps(rows).encode(), b''))])
+        self.assertEqual(db.open_tables(r, self.cfg, 'x'), rows)
+        r = FakeRunner([(['docker'], Result(0, b'160004\n', b''))])
+        self.assertEqual(db.server_version_num(r, self.cfg), 160004)
+        r = FakeRunner([(['docker'], Result(0, b'abc', b''))])
+        self.assertIsNone(db.server_version_num(r, self.cfg))
+        r = FakeRunner([(['docker'], Result(1, b'', b''))])
+        self.assertIsNone(db.server_version_num(r, self.cfg))
+
+
+class RestoreCheckTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.cfg = make_config(self.tmp)
+        self.sent = []
+        self.alerts = AlertBook(self.tmp / 'alerts.json', lambda t: self.sent.append(t) or True)
+        self.counts = dict(COUNTS)
+        self.restore_rc = 0
+
+    def snap(self, name='20261210T210000_0-1000.dump'):
+        self.cfg.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.snapshots_dir / name).write_bytes(b'PGDMP')
+        return name
+
+    def runner(self):
+        def psql(argv, kw):
+            if 'json_build_object' in argv[-1]:
+                return counts_reply(self.counts)
+            return OK
+        return FakeRunner([
+            (['docker'], OK),
+            (['docker', 'exec', '-i', 'bar-pos-postgres', 'psql'], psql),
+            (['docker', 'exec', '-i', 'bar-pos-postgres', 'pg_restore'],
+             lambda a, k: Result(self.restore_rc, b'', b'')),
+        ])
+
+    def check(self, now=T0, runner=None):
+        return restorecheck.run_restore_check(self.cfg, runner or self.runner(), self.alerts, now)
+
+    def state(self):
+        return read_json(self.cfg.state_dir / 'restorecheck.json', {})
+
+    def test_no_snapshot_skipped(self):
+        o = self.check()
+        self.assertEqual((o.kind, o.reason), ('skipped', 'no-snapshot'))
+        self.assertEqual(self.state(), {})
+
+    def test_check_ok_clears_alert(self):
+        self.snap()
+        self.alerts.fire('restore_check_failed', 'x', T0)
+        self.sent.clear()
+        o = self.check()
+        self.assertEqual(o.kind, 'ok')
+        self.assertEqual(o.counts, COUNTS)
+        self.assertFalse(self.alerts.is_active('restore_check_failed'))
+        self.assertEqual(self.sent, ['予備機の写しを戻す確認が通りました。'])
+        st = self.state()
+        self.assertEqual((st['last_checked_name'], st['last_result']), ('20261210T210000_0-1000.dump', 'ok'))
+        self.assertEqual(st['counts'], COUNTS)
+
+    def test_check_failed_fires_once(self):
+        self.snap()
+        self.restore_rc = 1
+        o = self.check()
+        self.assertEqual((o.kind, o.reason), ('failed', 'restore:exit:1'))
+        self.check(T0 + timedelta(hours=1))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.state()['last_result'], 'failed')
+
+    def test_check_skipped_when_already_checked(self):
+        name = self.snap()
+        self.check()
+        r = self.runner()
+        o = self.check(T0 + timedelta(hours=1), r)
+        self.assertEqual((o.kind, o.name, o.reason), ('skipped', name, 'already-checked'))
+        self.assertEqual(r.calls, [])
+
+    def test_check_retries_same_snapshot_after_failure(self):
+        name = self.snap()
+        self.restore_rc = 1
+        self.assertEqual(self.check().kind, 'failed')
+        self.restore_rc = 0
+        o = self.check(T0 + timedelta(hours=1))
+        self.assertEqual((o.kind, o.name), ('ok', name))
+
+    def test_check_runs_on_new_snapshot_59_minutes_later(self):
+        self.snap()
+        self.check()
+        new = self.snap('20261210T213000_0-2000.dump')
+        o = self.check(T0 + timedelta(minutes=59))
+        self.assertEqual((o.kind, o.name), ('ok', new))
+
+    def test_check_requires_rows(self):
+        self.snap()
+        self.counts['tables'] = 0
+        o = self.check()
+        self.assertEqual((o.kind, o.reason), ('failed', 'empty'))
+        self.counts.update(tables=1, system_settings=0)
+        self.assertEqual(self.check().reason, 'empty')
+
+    def test_check_counts_unreadable(self):
+        self.snap()
+        self.counts = {'tables': 1}
+        self.assertEqual(self.check().reason, 'counts')
+
+    def test_check_recreate_failure(self):
+        self.snap()
+        r = FakeRunner([(['docker'], Result(1, b'', b'down'))])
+        o = self.check(runner=r)
+        self.assertEqual((o.kind, o.reason), ('failed', 'recreate'))
+
+
+if __name__ == '__main__':
+    unittest.main()

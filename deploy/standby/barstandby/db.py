@@ -1,0 +1,111 @@
+"""予備機の PostgreSQL コンテナの操作。切り替え（本番の DB 名へ戻す）と、毎時の戻し確認が同じ部品を使う。"""
+import json
+import re
+import time
+from pathlib import Path
+
+from barstandby.runner import Result
+
+DB_NAME_RE = r'^[a-z_][a-z0-9_]*$'
+
+_COUNT_KEYS = ('tables', 'menu_items', 'orders', 'order_items', 'system_settings')
+
+_COUNTS_SQL = (
+    "SELECT json_build_object("
+    "'tables', (SELECT count(*) FROM tables), "
+    "'menu_items', (SELECT count(*) FROM menu_items), "
+    "'orders', (SELECT count(*) FROM orders), "
+    "'order_items', (SELECT count(*) FROM order_items), "
+    "'system_settings', (SELECT count(*) FROM system_settings))")
+
+_OPEN_TABLES_SQL = """SELECT COALESCE(json_agg(row_to_json(x) ORDER BY x.id), '[]'::json) FROM (
+  SELECT t.id, t.name, o.guest_count, o.total_amount::float AS total,
+         to_char(max(oi.created_at) AT TIME ZONE 'Asia/Tokyo', 'HH24:MI') AS last_order
+  FROM orders o JOIN tables t ON t.id = o.table_id
+  LEFT JOIN order_items oi ON oi.order_id = o.id
+  WHERE o.status = 'open'
+  GROUP BY t.id, t.name, o.id, o.guest_count, o.total_amount
+) x"""
+
+
+class DbError(Exception):
+    pass
+
+
+def _exec(cfg, *args) -> list[str]:
+    return ['docker', 'exec', '-i', cfg.db_container, *args]
+
+
+def psql(runner, cfg, dbname, sql, timeout=60) -> Result:
+    return runner.run(
+        _exec(cfg, 'psql', '-U', cfg.db_user, '-d', dbname, '-v', 'ON_ERROR_STOP=1', '-At', '-c', sql),
+        timeout=timeout)
+
+
+def wait_ready(runner, cfg, timeout_s=60, sleep=time.sleep) -> bool:
+    start = time.monotonic()
+    # 偽の sleep（待たない）を渡されても終わるよう、回数でも止める
+    for _ in range(timeout_s // 2 + 1):
+        res = runner.run(['docker', 'exec', cfg.db_container, 'pg_isready', '-U', cfg.db_user], timeout=10)
+        if res.returncode == 0:
+            return True
+        if time.monotonic() - start >= timeout_s:
+            break
+        sleep(2)
+    return False
+
+
+def recreate_database(runner, cfg, dbname) -> None:
+    # 名前とユーザー名は SQL に埋め込むので、コマンドを呼ぶ前に形を確かめる
+    for value in (dbname, cfg.db_user):
+        if not re.match(DB_NAME_RE, value):
+            raise ValueError('DB 名・ユーザー名に使えない文字があります')
+    for sql in (f'DROP DATABASE IF EXISTS {dbname} WITH (FORCE)',
+                f'CREATE DATABASE {dbname} OWNER {cfg.db_user}'):
+        res = psql(runner, cfg, 'postgres', sql)
+        if res.returncode != 0:
+            raise DbError(f'DB の作り直しに失敗しました（終了コード {res.returncode}）')
+
+
+def restore_dump(runner, cfg, dump: Path, dbname) -> Result:
+    return runner.run(
+        _exec(cfg, 'pg_restore', '-U', cfg.db_user, '-d', dbname, '--exit-on-error'),
+        timeout=600, stdin_path=dump)
+
+
+def _json_query(runner, cfg, dbname, sql):
+    res = psql(runner, cfg, dbname, sql)
+    if res.returncode != 0:
+        raise DbError(f'問い合わせに失敗しました（終了コード {res.returncode}）')
+    try:
+        return json.loads(res.stdout.decode('utf-8', 'replace'))
+    except ValueError:
+        raise DbError('問い合わせの結果を読めません')
+
+
+def table_counts(runner, cfg, dbname) -> dict[str, int]:
+    data = _json_query(runner, cfg, dbname, _COUNTS_SQL)
+    if not isinstance(data, dict):
+        raise DbError('件数の形が違います')
+    out = {}
+    for k in _COUNT_KEYS:
+        v = data.get(k)
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise DbError('件数の形が違います')
+        out[k] = v
+    return out
+
+
+def open_tables(runner, cfg, dbname) -> list[dict]:
+    data = _json_query(runner, cfg, dbname, _OPEN_TABLES_SQL)
+    if not isinstance(data, list):
+        raise DbError('開いている卓の形が違います')
+    return data
+
+
+def server_version_num(runner, cfg) -> int | None:
+    res = psql(runner, cfg, 'postgres', 'SHOW server_version_num')
+    if res.returncode != 0:
+        return None
+    text = res.stdout.decode('utf-8', 'replace').strip()
+    return int(text) if text.isdigit() else None

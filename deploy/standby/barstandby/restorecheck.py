@@ -1,0 +1,54 @@
+"""最新の写しを確認用 DB に実際に戻し、切り替えのときに戻せることを確かめる（毎時）。"""
+from dataclasses import dataclass
+
+from barstandby import clock, db, messages, snapshots, state
+
+ALERT_KEY = 'restore_check_failed'
+
+
+@dataclass
+class CheckOutcome:
+    kind: str  # 'ok' | 'failed' | 'skipped'
+    name: str | None = None
+    counts: dict | None = None
+    reason: str | None = None
+
+
+def _check(cfg, runner, snap) -> CheckOutcome:
+    try:
+        db.recreate_database(runner, cfg, cfg.check_db_name)
+    except (db.DbError, OSError, ValueError):
+        return CheckOutcome('failed', snap.name, reason='recreate')
+    try:
+        res = db.restore_dump(runner, cfg, snap.path, cfg.check_db_name)
+    except OSError:
+        return CheckOutcome('failed', snap.name, reason='restore:exit:-1')
+    if res.returncode != 0:
+        return CheckOutcome('failed', snap.name, reason=f'restore:exit:{res.returncode}')
+    try:
+        counts = db.table_counts(runner, cfg, cfg.check_db_name)
+    except (db.DbError, OSError):
+        return CheckOutcome('failed', snap.name, reason='counts')
+    if counts['tables'] < 1 or counts['system_settings'] < 1:
+        return CheckOutcome('failed', snap.name, counts=counts, reason='empty')
+    return CheckOutcome('ok', snap.name, counts=counts)
+
+
+def run_restore_check(cfg, runner, alerts, now) -> CheckOutcome:
+    snap = snapshots.latest(cfg)
+    if snap is None:
+        return CheckOutcome('skipped', reason='no-snapshot')
+    path = cfg.state_dir / 'restorecheck.json'
+    last = state.read_json(path, {})
+    # 前回が失敗なら同じ写しでも確かめ直す（一時的な失敗の知らせが、新しい写しの来ない日に残り続けないように）
+    if last.get('last_checked_name') == snap.name and last.get('last_result') == 'ok':
+        return CheckOutcome('skipped', snap.name, reason='already-checked')
+    outcome = _check(cfg, runner, snap)
+    state.write_json(path, {
+        'last_checked_name': snap.name, 'last_checked_at': clock.iso(now),
+        'last_result': outcome.kind, 'counts': outcome.counts})
+    if outcome.kind == 'ok':
+        alerts.clear(ALERT_KEY, now, messages.restore_check_ok())
+    else:
+        alerts.fire(ALERT_KEY, messages.restore_check_failed(now), now)
+    return outcome
