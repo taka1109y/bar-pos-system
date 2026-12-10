@@ -36,9 +36,9 @@ def _exec(cfg, *args) -> list[str]:
     return ['docker', 'exec', '-i', cfg.db_container, *args]
 
 
-def psql(runner, cfg, dbname, sql, timeout=60) -> Result:
+def psql(runner, cfg, dbname, sql, timeout=60, *, user=None) -> Result:
     return runner.run(
-        _exec(cfg, 'psql', '-U', cfg.db_user, '-d', dbname, '-v', 'ON_ERROR_STOP=1', '-At', '-c', sql),
+        _exec(cfg, 'psql', '-U', user or cfg.db_user, '-d', dbname, '-v', 'ON_ERROR_STOP=1', '-At', '-c', sql),
         timeout=timeout)
 
 
@@ -55,26 +55,49 @@ def wait_ready(runner, cfg, timeout_s=60, sleep=time.sleep) -> bool:
     return False
 
 
-def recreate_database(runner, cfg, dbname) -> None:
+def ensure_role(runner, cfg, role) -> None:
+    """権限を絞った DB ユーザーを（無ければ）作り、毎回その絞り込みを掛け直す。
+
+    写しは乗っ取られたメイン機から来うるので、確認用の復元は管理者では行わない。
+    パスワードは付けない（コンテナ内のソケット接続でだけ入る）。
+    """
+    if not re.match(DB_NAME_RE, role):
+        raise ValueError('ユーザー名に使えない文字があります')
+    create = (f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
+              f"THEN CREATE ROLE {role} LOGIN; END IF; END $$")
+    # 誰かが権限を足していても戻す
+    alter = f'ALTER ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
+    for sql in (create, alter):
+        res = psql(runner, cfg, 'postgres', sql)
+        if res.returncode != 0:
+            raise DbError(f'DB ユーザーの用意に失敗しました（終了コード {res.returncode}）')
+
+
+def recreate_database(runner, cfg, dbname, *, owner=None) -> None:
+    owner = owner or cfg.db_user
     # 名前とユーザー名は SQL に埋め込むので、コマンドを呼ぶ前に形を確かめる
-    for value in (dbname, cfg.db_user):
+    for value in (dbname, owner):
         if not re.match(DB_NAME_RE, value):
             raise ValueError('DB 名・ユーザー名に使えない文字があります')
     for sql in (f'DROP DATABASE IF EXISTS {dbname} WITH (FORCE)',
-                f'CREATE DATABASE {dbname} OWNER {cfg.db_user}'):
+                f'CREATE DATABASE {dbname} OWNER {owner}'):
         res = psql(runner, cfg, 'postgres', sql)
         if res.returncode != 0:
             raise DbError(f'DB の作り直しに失敗しました（終了コード {res.returncode}）')
 
 
-def restore_dump(runner, cfg, dump: Path, dbname) -> Result:
-    return runner.run(
-        _exec(cfg, 'pg_restore', '-U', cfg.db_user, '-d', dbname, '--exit-on-error'),
-        timeout=600, stdin_path=dump)
+def restore_dump(runner, cfg, dump: Path, dbname, *, user=None) -> Result:
+    if user is None:
+        argv = _exec(cfg, 'pg_restore', '-U', cfg.db_user, '-d', dbname, '--exit-on-error')
+    else:
+        # --role（SET ROLE）は写しの中の RESET ROLE で破れるので使わず、必ずそのユーザーで接続する
+        argv = _exec(cfg, 'pg_restore', '-U', user, '-d', dbname,
+                     '--no-owner', '--no-privileges', '--exit-on-error')
+    return runner.run(argv, timeout=600, stdin_path=dump)
 
 
-def _json_query(runner, cfg, dbname, sql):
-    res = psql(runner, cfg, dbname, sql)
+def _json_query(runner, cfg, dbname, sql, user=None):
+    res = psql(runner, cfg, dbname, sql, user=user)
     if res.returncode != 0:
         raise DbError(f'問い合わせに失敗しました（終了コード {res.returncode}）')
     try:
@@ -83,8 +106,8 @@ def _json_query(runner, cfg, dbname, sql):
         raise DbError('問い合わせの結果を読めません')
 
 
-def table_counts(runner, cfg, dbname) -> dict[str, int]:
-    data = _json_query(runner, cfg, dbname, _COUNTS_SQL)
+def table_counts(runner, cfg, dbname, *, user=None) -> dict[str, int]:
+    data = _json_query(runner, cfg, dbname, _COUNTS_SQL, user)
     if not isinstance(data, dict):
         raise DbError('件数の形が違います')
     out = {}
@@ -96,8 +119,8 @@ def table_counts(runner, cfg, dbname) -> dict[str, int]:
     return out
 
 
-def open_tables(runner, cfg, dbname) -> list[dict]:
-    data = _json_query(runner, cfg, dbname, _OPEN_TABLES_SQL)
+def open_tables(runner, cfg, dbname, *, user=None) -> list[dict]:
+    data = _json_query(runner, cfg, dbname, _OPEN_TABLES_SQL, user)
     if not isinstance(data, list):
         raise DbError('開いている卓の形が違います')
     return data

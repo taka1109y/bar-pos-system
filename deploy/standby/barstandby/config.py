@@ -27,6 +27,7 @@ class Config:
     db_user: str = 'bar'
     db_name: str = 'bardb'
     check_db_name: str = 'bardb_check'
+    check_role: str = 'barstandby_check'
     export_script: Path = Path('/usr/local/sbin/bar-pos-export')
     web_port: int = 8080
     root_helper: Path = Path('/usr/local/sbin/bar-pos-standby')
@@ -111,6 +112,7 @@ _KEYS = [
     ('standby.db_user', 'db_user', str, False),
     ('standby.db_name', 'db_name', str, False),
     ('standby.check_db_name', 'check_db_name', str, False),
+    ('standby.check_role', 'check_role', str, False),
     ('standby.export_script', 'export_script', Path, False),
     ('web.port', 'web_port', int, False),
     ('web.root_helper', 'root_helper', Path, False),

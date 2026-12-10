@@ -48,6 +48,37 @@ class DbFunctionsTest(unittest.TestCase):
             db.recreate_database(r, cfg, 'bardb_check')
         self.assertEqual(r.calls, [])
 
+    def test_ensure_role_two_statements(self):
+        r = FakeRunner([(['docker'], OK)])
+        db.ensure_role(r, self.cfg, 'barstandby_check')
+        self.assertEqual(len(r.calls), 2)
+        self.assertIn('CREATE ROLE barstandby_check LOGIN', r.calls[0][-1])
+        self.assertIn('pg_roles', r.calls[0][-1])
+        self.assertEqual(r.calls[1][-1], 'ALTER ROLE barstandby_check LOGIN NOSUPERUSER NOCREATEDB '
+                                         'NOCREATEROLE NOREPLICATION NOBYPASSRLS')
+        self.assertEqual(r.calls[0][r.calls[0].index('-d') + 1], 'postgres')
+        self.assertEqual(r.calls[0][r.calls[0].index('-U') + 1], 'bar')
+
+    def test_ensure_role_rejects_bad_name_and_failure(self):
+        r = FakeRunner([(['docker'], OK)])
+        with self.assertRaises(ValueError):
+            db.ensure_role(r, self.cfg, "x'; drop")
+        self.assertEqual(r.calls, [])
+        r = FakeRunner([(['docker'], Result(1, b'', b''))])
+        with self.assertRaises(db.DbError):
+            db.ensure_role(r, self.cfg, 'barstandby_check')
+
+    def test_recreate_with_owner_and_restricted_restore(self):
+        r = FakeRunner([(['docker'], OK)])
+        db.recreate_database(r, self.cfg, 'bardb_check', owner='barstandby_check')
+        self.assertEqual(r.calls[1][-1], 'CREATE DATABASE bardb_check OWNER barstandby_check')
+        with self.assertRaises(ValueError):
+            db.recreate_database(r, self.cfg, 'bardb_check', owner='x; drop')
+        db.restore_dump(r, self.cfg, Path('/x/a.dump'), 'bardb_check', user='barstandby_check')
+        self.assertEqual(r.calls[-1], ['docker', 'exec', '-i', 'bar-pos-postgres', 'pg_restore', '-U',
+                                       'barstandby_check', '-d', 'bardb_check', '--no-owner',
+                                       '--no-privileges', '--exit-on-error'])
+
     def test_recreate_failure_raises(self):
         r = FakeRunner([(['docker'], Result(1, b'', b'boom'))])
         with self.assertRaises(db.DbError):
@@ -174,6 +205,27 @@ class RestoreCheckTest(unittest.TestCase):
         o = self.check(T0 + timedelta(minutes=59))
         self.assertEqual((o.kind, o.name), ('ok', new))
 
+    def test_check_uses_restricted_role(self):
+        self.snap()
+        r = self.runner()
+        self.assertEqual(self.check(runner=r).kind, 'ok')
+        sqls = [c[-1] for c in r.calls]
+        self.assertTrue(sqls[0].startswith('DO $$'))
+        self.assertTrue(sqls[1].startswith('ALTER ROLE barstandby_check'))
+        self.assertIn('CREATE DATABASE bardb_check OWNER barstandby_check', sqls)
+        restore = [c for c in r.calls if 'pg_restore' in c][0]
+        self.assertEqual(restore[restore.index('-U') + 1], 'barstandby_check')
+        self.assertIn('--no-owner', restore)
+        self.assertIn('--no-privileges', restore)
+        counts = [c for c in r.calls if 'json_build_object' in c[-1]][0]
+        self.assertEqual(counts[counts.index('-U') + 1], 'barstandby_check')
+
+    def test_check_role_failure(self):
+        self.snap()
+        r = FakeRunner([(['docker'], Result(1, b'', b'down'))])
+        o = self.check(runner=r)
+        self.assertEqual((o.kind, o.reason), ('failed', 'role'))
+
     def test_check_requires_rows(self):
         self.snap()
         self.counts['tables'] = 0
@@ -189,7 +241,8 @@ class RestoreCheckTest(unittest.TestCase):
 
     def test_check_recreate_failure(self):
         self.snap()
-        r = FakeRunner([(['docker'], Result(1, b'', b'down'))])
+        # role の用意は通り、DB の作り直しだけ失敗する
+        r = FakeRunner([(['docker'], lambda a, k: Result(1, b'', b'down') if 'DATABASE' in a[-1] else OK)])
         o = self.check(runner=r)
         self.assertEqual((o.kind, o.reason), ('failed', 'recreate'))
 

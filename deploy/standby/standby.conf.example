@@ -19,6 +19,8 @@ db_container = bar-pos-postgres
 db_user = bar
 db_name = bardb
 check_db_name = bardb_check
+# 戻し確認に使う権限を絞った DB ユーザー（既定のままでよい。確認のたびに無ければ作る）
+check_role = barstandby_check
 export_script = /usr/local/sbin/bar-pos-export
 
 [web]

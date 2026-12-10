@@ -15,18 +15,23 @@ class CheckOutcome:
 
 
 def _check(cfg, runner, snap) -> CheckOutcome:
+    role = cfg.check_role
     try:
-        db.recreate_database(runner, cfg, cfg.check_db_name)
+        db.ensure_role(runner, cfg, role)
+    except (db.DbError, OSError, ValueError):
+        return CheckOutcome('failed', snap.name, reason='role')
+    try:
+        db.recreate_database(runner, cfg, cfg.check_db_name, owner=role)
     except (db.DbError, OSError, ValueError):
         return CheckOutcome('failed', snap.name, reason='recreate')
     try:
-        res = db.restore_dump(runner, cfg, snap.path, cfg.check_db_name)
+        res = db.restore_dump(runner, cfg, snap.path, cfg.check_db_name, user=role)
     except OSError:
         return CheckOutcome('failed', snap.name, reason='restore:exit:-1')
     if res.returncode != 0:
         return CheckOutcome('failed', snap.name, reason=f'restore:exit:{res.returncode}')
     try:
-        counts = db.table_counts(runner, cfg, cfg.check_db_name)
+        counts = db.table_counts(runner, cfg, cfg.check_db_name, user=role)
     except (db.DbError, OSError):
         return CheckOutcome('failed', snap.name, reason='counts')
     if counts['tables'] < 1 or counts['system_settings'] < 1:

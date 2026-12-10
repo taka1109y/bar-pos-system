@@ -18,6 +18,7 @@ from tests.helpers import at, make_config
 REPO = Path(__file__).resolve().parents[3]
 SRC = 'standby_it_src'
 DST = 'standby_it_dst'
+ROLE = 'standby_it_restorer'
 CONTAINER = 'bar-pos-postgres'
 
 SEED_SQL = """
@@ -54,10 +55,15 @@ class PgIntegrationTest(unittest.TestCase):
         cls.tmp = Path(tmp.name)
         cls.runner = Runner()
         docker = shutil.which('docker')
-        cls.cfg = make_config(cls.tmp, export_script=REPO / 'deploy/standby/main/bar-pos-export')
+        assert ROLE.startswith('standby_it_')
+        cls.cfg = make_config(cls.tmp, export_script=REPO / 'deploy/standby/main/bar-pos-export',
+                              check_role=ROLE)
         cls.settings = cls.tmp / 'export-settings.json'
         cls.settings.write_text(json.dumps({
             'container': CONTAINER, 'db_user': 'bar', 'db_name': SRC, 'docker': docker}))
+        db.ensure_role(cls.runner, cls.cfg, ROLE)
+        # DB の DROP（後から登録＝先に流れる）のあとに role が消える順にする
+        cls.addClassCleanup(db.psql, cls.runner, cls.cfg, 'postgres', f'DROP ROLE IF EXISTS {ROLE}')
         for name in (SRC, DST):
             db.recreate_database(cls.runner, cls.cfg, name)
             # 途中で失敗しても消えるよう、作った直後に登録する
@@ -74,7 +80,8 @@ class PgIntegrationTest(unittest.TestCase):
         db.recreate_database(self.runner, self.cfg, DST)
         # 写しの置き場所は試験ごとに分ける（同じ LSN だと 2 回目が unchanged になるため）
         d = Path(tempfile.mkdtemp(dir=self.tmp))
-        self.cfg = make_config(d, export_script=REPO / 'deploy/standby/main/bar-pos-export')
+        self.cfg = make_config(d, export_script=REPO / 'deploy/standby/main/bar-pos-export',
+                               check_role=ROLE)
 
     def _pull(self):
         transport = LocalTransport(self.cfg, self.runner, settings_path=self.settings)
@@ -99,6 +106,28 @@ class PgIntegrationTest(unittest.TestCase):
         broken = self.tmp / 'broken.dump'
         broken.write_bytes(data[:len(data) // 2])
         res = db.restore_dump(self.runner, self.cfg, broken, DST)
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_restricted_restore_reads_back(self):
+        snap = self._pull()
+        db.recreate_database(self.runner, self.cfg, DST, owner=ROLE)
+        res = db.restore_dump(self.runner, self.cfg, snap.path, DST, user=ROLE)
+        self.assertEqual(res.returncode, 0, res.stderr.decode('utf-8', 'replace'))
+        c = db.table_counts(self.runner, self.cfg, DST, user=ROLE)
+        self.assertEqual((c['tables'], c['orders'], c['order_items'], c['menu_items']), (2, 1, 1, 1))
+        self.assertGreaterEqual(c['system_settings'], 1)
+
+    def test_superuser_only_object_fails_restricted_restore(self):
+        # internal 言語の関数は管理者でしか作れない＝絞ったユーザーの復元では失敗するはず
+        res = db.psql(self.runner, self.cfg, SRC,
+                      "CREATE FUNCTION standby_it_evil(integer) RETURNS integer "
+                      "LANGUAGE internal STRICT AS 'int4abs'")
+        self.assertEqual(res.returncode, 0, res.stderr.decode('utf-8', 'replace'))
+        self.addCleanup(db.psql, self.runner, self.cfg, SRC,
+                        'DROP FUNCTION IF EXISTS standby_it_evil(integer)')
+        snap = self._pull()
+        db.recreate_database(self.runner, self.cfg, DST, owner=ROLE)
+        res = db.restore_dump(self.runner, self.cfg, snap.path, DST, user=ROLE)
         self.assertNotEqual(res.returncode, 0)
 
 
