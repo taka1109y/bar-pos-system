@@ -1,0 +1,2 @@
+# メイン機の /etc/sudoers.d/bar-pos-export（0440）。写し出し用ユーザーが、このスクリプトだけをパスワード無しで root 実行できる。
+<export-user> ALL=(root) NOPASSWD: /usr/local/sbin/bar-pos-export

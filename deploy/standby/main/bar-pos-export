@@ -1,0 +1,227 @@
+#!/usr/bin/python3
+"""メイン機の写し出し（読み取り専用）。予備機の SSH 鍵の forced command から sudo で root として動く。
+
+受け付けるのは status・lsn・db・images-manifest・image <name> だけ。それ以外は何も実行せず終了コード 2。
+終了コード: 0=成功・1=失敗・2=受け付けない。標準ライブラリだけ（barstandby は import しない）。
+"""
+import errno
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+
+DEFAULTS = {
+    'docker': 'docker', 'git': 'git',
+    'container': 'bar-pos-postgres', 'server_container': 'bar-pos-server',
+    'db_user': 'bar', 'db_name': 'bardb',
+    'repo_dir': '/opt/bar-pos-system', 'disk_path': '/',
+}
+CHUNK = 64 * 1024
+
+
+class Failure(Exception):
+    """失敗（終了コード 1）。理由は短く stderr へ。設定や環境変数の中身は含めない。"""
+
+
+def safe_name(name: str) -> bool:
+    """画像名として安全か。パス区切り・制御文字・先頭ドット・長すぎる名前を拒む。"""
+    if not name:
+        return False
+    try:
+        raw = name.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    if len(raw) > 255 or name.startswith('.'):
+        return False
+    return not any(c == '/' or ord(c) < 0x20 or ord(c) == 0x7f for c in name)
+
+
+def load_settings() -> dict:
+    s = dict(DEFAULTS)
+    path = os.environ.get('BARPOS_EXPORT_SETTINGS')
+    if path:
+        try:
+            with open(path, encoding='utf-8') as f:
+                extra = json.load(f)
+        except (OSError, ValueError):
+            raise Failure('設定ファイルを読めません')
+        if not isinstance(extra, dict):
+            raise Failure('設定ファイルの形が違います')
+        s.update(extra)  # 既定の上に足す（部分的な上書き）
+    return s
+
+
+def run_text(argv: list) -> str:
+    """外部コマンドを実行して標準出力を返す。shell は使わない。"""
+    try:
+        p = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        raise Failure('外部コマンドを実行できません')
+    if p.returncode != 0:
+        raise Failure('外部コマンドが失敗しました')
+    return p.stdout.decode('utf-8', 'replace').strip()
+
+
+def psql(s: dict, sql: str) -> str:
+    return run_text([s['docker'], 'exec', s['container'], 'psql', '-U', s['db_user'],
+                     '-d', s['db_name'], '-At', '-c', sql])
+
+
+def read_lsn(s: dict) -> str:
+    v = psql(s, 'SELECT pg_current_wal_lsn()')
+    hi, sep, lo = v.partition('/')
+    hexd = set('0123456789abcdefABCDEF')
+    if not (sep and hi and lo and set(hi) <= hexd and set(lo) <= hexd):
+        raise Failure('LSN の形が想定と違います')
+    return v
+
+
+def read_pg_version(s: dict) -> int:
+    v = psql(s, 'SHOW server_version_num')
+    if not (v.isascii() and v.isdigit()):
+        raise Failure('PostgreSQL の版の形が想定と違います')
+    return int(v)
+
+
+def uploads_dir(s: dict) -> str:
+    d = run_text([s['docker'], 'inspect', '-f',
+                  '{{range .Mounts}}{{if eq .Destination "/app/uploads"}}{{.Source}}{{end}}{{end}}',
+                  s['server_container']])
+    if not d:
+        raise Failure('画像の置き場所が分かりません')
+    return d
+
+
+def cmd_status(s: dict) -> None:
+    commit = run_text([s['git'], '-c', f'safe.directory={s["repo_dir"]}', '-C', s['repo_dir'],
+                       'rev-parse', 'HEAD'])
+    pg = read_pg_version(s)
+    try:
+        u = shutil.disk_usage(s['disk_path'])
+    except OSError:
+        raise Failure('ディスクの空きを読めません')
+    pct = int(u.free * 100 // u.total) if u.total else 0
+    # 3つとも読めてから1行だけ出す（途中までの JSON を出さない）
+    sys.stdout.write(json.dumps({'commit': commit, 'pg_version_num': pg, 'disk_free_pct': pct}) + '\n')
+
+
+def cmd_lsn(s: dict) -> None:
+    sys.stdout.write(read_lsn(s) + '\n')
+
+
+def cmd_db(s: dict) -> None:
+    lsn = read_lsn(s)  # pg_dump より前に読む
+    out = sys.stdout.buffer
+    h = hashlib.sha256()
+    n = 0
+    try:
+        # pg_dump 自身の stderr は捨てる＝成功の行が必ず stderr の最後になる
+        p = subprocess.Popen([s['docker'], 'exec', s['container'], 'pg_dump', '-Fc',
+                              '-U', s['db_user'], s['db_name']],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except OSError:
+        raise Failure('pg_dump を始められません')
+    try:
+        while True:
+            chunk = p.stdout.read(CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+            n += len(chunk)
+            out.write(chunk)
+        out.flush()
+    except BaseException:
+        p.kill()
+        raise
+    finally:
+        p.stdout.close()
+        rc = p.wait()
+    if rc != 0:
+        raise Failure('pg_dump が失敗しました')
+    sys.stderr.write(f'BARPOS-EXPORT-OK sha256={h.hexdigest()} bytes={n} lsn={lsn}\n')
+
+
+def cmd_manifest(s: dict) -> None:
+    d = uploads_dir(s)
+    rows = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        raise Failure('画像の置き場所を読めません')
+    for name in names:
+        if not safe_name(name):
+            continue
+        try:
+            st = os.lstat(os.path.join(d, name))
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):  # lstat なのでシンボリックリンクは除かれる
+            rows.append({'name': name, 'size': st.st_size, 'mtime': int(st.st_mtime)})
+    sys.stdout.write(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
+
+
+def cmd_image(s: dict, name: str) -> int:
+    d = uploads_dir(s)
+    try:
+        fd = os.open(os.path.join(d, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        # シンボリックリンク（ELOOP）は受け付けない。それ以外の開けない理由は失敗
+        if e.errno == errno.ELOOP:
+            return 2
+        raise Failure('画像を開けません')
+    with os.fdopen(fd, 'rb') as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return 2  # 通常ファイルだけ
+        h = hashlib.sha256()
+        n = 0
+        out = sys.stdout.buffer
+        while True:
+            chunk = f.read(CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+            n += len(chunk)
+            out.write(chunk)
+        out.flush()
+    sys.stderr.write(f'BARPOS-EXPORT-OK sha256={h.hexdigest()} bytes={n}\n')
+    return 0
+
+
+def main(argv: list) -> int:
+    if len(argv) != 1:
+        return 2
+    cmd, _, rest = argv[0].partition(' ')
+    if cmd in ('status', 'lsn', 'db', 'images-manifest'):
+        if rest:
+            return 2
+    elif cmd == 'image':
+        if not safe_name(rest):
+            return 2
+    else:
+        return 2
+    try:
+        s = load_settings()
+        if cmd == 'status':
+            cmd_status(s)
+        elif cmd == 'lsn':
+            cmd_lsn(s)
+        elif cmd == 'db':
+            cmd_db(s)
+        elif cmd == 'images-manifest':
+            cmd_manifest(s)
+        else:
+            return cmd_image(s, rest)
+    except Failure as e:
+        sys.stderr.write(f'bar-pos-export: {e}\n')
+        return 1
+    except (BrokenPipeError, OSError):
+        sys.stderr.write('bar-pos-export: 入出力に失敗しました\n')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

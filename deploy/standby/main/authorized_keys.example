@@ -1,0 +1,1 @@
+from="STANDBY_IP",restrict,command="sudo -n /usr/local/sbin/bar-pos-export \"$SSH_ORIGINAL_COMMAND\"" ssh-ed25519 <予備機の公開鍵> bar-pos-standby
