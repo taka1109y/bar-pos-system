@@ -123,7 +123,7 @@ sudo bar-pos-standby set-pin     # 4〜8桁の数字を2回聞かれる（画面
 
 ### 切り替えが失敗したとき
 
-切り替えが失敗したら、IP とレジは巻き戻されます。それでも IP が予備機に残っていたら、外します。**外す前に必ず** `sudo bar-pos-standby status` を見て、`mode` が `standby`（本番中ではない）ことを確かめてください。本番中（`active`）に外すと、営業中のレジにつながらなくなります。
+切り替えが失敗したら、IP とレジは巻き戻されます。それでも IP が予備機に残っていたら、外します。**外す前に必ず** `sudo bar-pos-standby status` を見て、`mode` が `standby`（本番中ではない）で、かつ `failover_running` が `false`（切り替えが走っていない）ことを確かめてください。本番中（`active`）に外すと営業中のレジにつながらなくなります。切り替えのやり直しが走っている最中は、IP を名乗ったあとでも `mode` は `standby` のままなので、`failover_running` も見ます。
 
 ```
 sudo bar-pos-standby status
@@ -132,6 +132,13 @@ sudo ip addr del MAIN_IP/24 dev eth0     # MAIN_IP が表示され、status が 
 ```
 
 `eth0` と `/24` は、`standby.conf` の `interface`・`prefix_len` に合わせます。
+
+巻き戻しは、先に IP を外し、そのあとレジ（server・client）を止めます。巻き戻しの途中で止められると、レジが動いたまま残ることがあります。確かめて、残っていたら止めます（`/opt/bar-pos-system` は `standby.conf` の `repo_dir`、`bar-pos-system` は `compose_project`）。
+
+```
+docker compose -p bar-pos-system --project-directory /opt/bar-pos-system ps
+docker compose -p bar-pos-system --project-directory /opt/bar-pos-system stop server client
+```
 
 切り替えページの「前回の切り替えは失敗しました」の表示は `/run` にあるので、予備機を再起動すると消えます。
 

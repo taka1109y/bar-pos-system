@@ -5,7 +5,8 @@ Description=予備機: メイン機から予備機への切り替え
 Type=oneshot
 ExecStart=/usr/local/sbin/bar-pos-standby failover-run
 TimeoutStartSec=600
-# 時間切れの SIGTERM のあとも、巻き戻しと失敗の通知を済ませる時間を残す
-TimeoutStopSec=120
+# 手順中に時間切れの SIGTERM を受けたあとの片付けは ip 20＋compose stop 120＋systemctl start 60＋通知 10×2 ≒ 220 秒。
+# 120 だと IP を外す前・タイマーを戻す前に SIGKILL が来うる
+TimeoutStopSec=300
 # 秘密に触れる処理で作るファイルは、自分以外に読ませない
 UMask=0077

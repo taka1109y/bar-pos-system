@@ -230,24 +230,38 @@ def _quiet(name, fn) -> None:
     """巻き戻しの1コマンド。失敗・例外はログに出して続ける（止めない）。"""
     try:
         fn()
-    except Exception as e:  # noqa: BLE001
+    except (Exception, Terminated) as e:  # noqa: BLE001
+        # 最初の SIGTERM は1回しか例外にならず、2回目からは無視される。片付けの中で受け止めれば、
+        # 残りの片付け（IP の解除・タイマーの再開）は止められない
         reason = str(e) if isinstance(e, _StepFailed) else type(e).__name__
         logger.warning('巻き戻し %s が失敗しました（%s）', name, reason)
+
+
+def _send_failed(alerts, label) -> None:
+    """失敗の通知。送信の最中に止められたら（SIGTERM は1回しか例外にならない）もう1回だけ送る。"""
+    for _ in range(2):
+        try:
+            alerts.send_now(messages.failover_failed(label), mention=True)
+            return
+        except Terminated:
+            continue
+        except Exception as e:  # noqa: BLE001
+            logger.warning('失敗の通知を送れませんでした（%s）', type(e).__name__)
+            return
 
 
 def _rollback(ctx, index) -> None:
     """失敗のあと、中途半端な状態を元へ戻す。本番中の印（active.json）があるときは戻さない。"""
     runner, cfg = ctx['runner'], ctx['cfg']
     if index >= _TAKEOVER_INDEX and not cfg.active_file.exists():
-        # 同じ IP が2台に残らないよう、レジを止めて IP を外す
-        _quiet('compose stop', lambda: _check(
-            runner.run(cfg.compose_argv + ['stop', 'server', 'client'], timeout=120), 'compose stop'))
-
+        # 先に IP を外す（いちばん危ない残り物＝同じ IP が2台に残ること）。compose stop は最大120秒かかりうるので後
         def drop_ip():
             if _holds_ip(runner, cfg):
                 _check(runner.run(['ip', 'addr', 'del', f'{cfg.main_ip}/{cfg.prefix_len}',
                                    'dev', cfg.interface], timeout=10), 'ip del')
         _quiet('ip del', drop_ip)
+        _quiet('compose stop', lambda: _check(
+            runner.run(cfg.compose_argv + ['stop', 'server', 'client'], timeout=120), 'compose stop'))
     if index >= _STOP_PULL_INDEX:
         _quiet('systemctl start', lambda: _check(
             runner.run(['systemctl', 'start', *_TIMERS], timeout=60), 'systemctl start'))
@@ -273,22 +287,23 @@ def run_failover(cfg, *, runner, http_get, alerts, now_fn, sleep=time.sleep) -> 
     try:
         save()
         for index, entry in enumerate(prog['steps']):
-            entry['status'], entry['at'] = 'running', clock.iso(now_fn())
-            save()
             try:
+                # 印の保存もこの手順の一部（保存できない・止められたときも、その手順の失敗として巻き戻す）
+                entry['status'], entry['at'] = 'running', clock.iso(now_fn())
+                save()
                 _FUNCS[entry['key']](ctx)
+                entry['status'], entry['at'] = 'ok', clock.iso(now_fn())
+                save()
             except (Exception, Terminated) as e:  # noqa: BLE001 どんな例外・時間切れの停止でもその手順の失敗（文面は型名だけ）
                 reason = str(e) if isinstance(e, _StepFailed) else type(e).__name__
                 logger.warning('切り替えの手順 %s が失敗しました（%s）', entry['key'], reason)
                 entry['status'], entry['at'] = 'failed', clock.iso(now_fn())
                 prog['state'], prog['error'] = 'failed', entry['key']
                 prog['finished_at'] = clock.iso(now_fn())
-                save()
+                _quiet('save', save)
                 _rollback(ctx, index)
-                alerts.send_now(messages.failover_failed(entry['label']), mention=True)
+                _send_failed(alerts, entry['label'])
                 return prog
-            entry['status'], entry['at'] = 'ok', clock.iso(now_fn())
-            save()
         prog['state'], prog['finished_at'] = 'done', clock.iso(now_fn())
         save()
         return prog
@@ -312,7 +327,7 @@ def run_boot(cfg, *, runner, alerts, now) -> str:
 
 
 def run_demote(cfg, *, runner, alerts, now) -> None:
-    """メイン機を戻したあと、予備機を待機へ戻す。途中で止まったら active.json は残す（やり直せる）。"""
+    """予備機のレジを止め、メイン機のアドレス（MAIN_IP）を外して待機へ戻す。メイン機を MAIN_IP に戻す前に行う。途中で止まったら active.json は残す（やり直せる）。"""
     if not cfg.active_file.exists():
         raise RuntimeError('予備機は本番中ではありません')
     if runner.run(cfg.compose_argv + ['stop', 'server', 'client'], timeout=120).returncode != 0:

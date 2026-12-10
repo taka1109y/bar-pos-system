@@ -114,7 +114,7 @@ class UnitFilesTest(unittest.TestCase):
             self.assertIn('UMask=0077\n', unit(f'bar-pos-standby-{n}.service'), n)
         self.assertNotIn('UMask', unit('bar-pos-standby-web.service'))
         self.assertIn('TimeoutStartSec=7500\n', unit('bar-pos-standby-offsite.service'))
-        self.assertIn('TimeoutStopSec=120\n', unit('bar-pos-standby-failover.service'))
+        self.assertIn('TimeoutStopSec=300\n', unit('bar-pos-standby-failover.service'))
         self.assertIn('TimeoutStartSec=420\n', unit('bar-pos-standby-boot.service'))
 
     def test_web_unit_user_and_no_nonewprivileges(self):
@@ -166,7 +166,8 @@ class CliTest(unittest.TestCase):
             conf = write_env(Path(d))
             r = cli('demote', conf=conf)
             self.assertEqual(r.returncode, 2)
-            self.assertIn('メイン機へ戻したあとに --yes を付けて実行してください', r.stderr + r.stdout)
+            self.assertIn('予備機のレジを止め、メイン機のアドレス（MAIN_IP）を外します。メイン機を MAIN_IP に戻す前に、'
+                          'README「メイン機へ戻す」の手順③として --yes を付けて実行してください', r.stderr + r.stdout)
             self.assertFalse((Path(d) / 'data').exists())  # 何もしない
 
     def test_pause_range(self):

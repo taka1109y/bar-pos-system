@@ -8,6 +8,7 @@ import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 from barstandby import failover
 from barstandby.__main__ import install_sigterm_as_exception
@@ -45,6 +46,7 @@ class Base(unittest.TestCase):
         self.ip_del_rc = 0
         self.stop_rc = 0
         self.raise_in = None
+        self.compose_hook = None   # 指定すると compose の呼び出しの前に (argv) で呼ぶ
         self.arp_seq = None    # 指定すると arping -D の終了コードを順に返す
 
     def snaps(self, names=NAMES):
@@ -64,6 +66,8 @@ class Base(unittest.TestCase):
             return Result(self.restore_rc.pop(0), b'', b'')
 
         def compose(argv, kw):
+            if self.compose_hook:
+                self.compose_hook(argv)
             if self.compose_fail and self.compose_fail in argv:
                 return Result(1, b'', b'')
             return OK
@@ -354,11 +358,90 @@ class RollbackTest(Base):
         self.assertEqual((p['state'], p['error']), ('failed', 'start_app'))
         self.assertTrue(self.has(lambda c: c[-3:] == COMPOSE_STOP))
         self.assertIn(['ip', 'addr', 'del', 'MAIN_IP/24', 'dev', 'eth0'], r.calls)
+        self.assertIn(TIMERS_START, r.calls)
+        self.assertLess(r.calls.index(['ip', 'addr', 'del', 'MAIN_IP/24', 'dev', 'eth0']),
+                        next(i for i, c in enumerate(r.calls) if c[-3:] == COMPOSE_STOP))
         self.assertEqual(len(self.sent), 1)
         self.assertIn('<@x>', self.sent[0])
         self.assertIn('レジを起動する', self.sent[0])
         self.assertFalse(self.cfg.active_file.exists())
         self.assertFalse(failover.lock_path(self.cfg).exists())
+
+    def _sigterm_later(self, delay=0.3):
+        t = threading.Timer(delay, os.kill, (os.getpid(), signal.SIGTERM))
+        self.addCleanup(t.cancel)
+        t.start()
+
+    def _install_sigterm(self):
+        previous = install_sigterm_as_exception()
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+
+    def test_sigterm_during_rollback_still_cleans_up(self):
+        # 普通の失敗のあとの巻き戻しの最中に止められても、IP の解除・タイマーの再開・失敗の通知を済ませる
+        self.snaps()
+        self.health = False
+        self.ip_show = b'inet MAIN_IP/24'
+
+        def hook(argv):
+            if argv[-3:] == COMPOSE_STOP:
+                self._sigterm_later()
+                time.sleep(5)
+        self.compose_hook = hook
+        self._install_sigterm()
+        p = self.go()
+        c = self.r.calls
+        self.assertEqual((p['state'], p['error']), ('failed', 'start_app'))
+        delc = ['ip', 'addr', 'del', 'MAIN_IP/24', 'dev', 'eth0']
+        self.assertIn(delc, c)
+        self.assertLess(c.index(delc), next(i for i, x in enumerate(c) if x[-3:] == COMPOSE_STOP))
+        self.assertIn(TIMERS_START, c)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('<@x>', self.sent[0])
+        self.assertFalse(failover.lock_path(self.cfg).exists())
+        self.assertFalse(self.cfg.active_file.exists())
+
+    def test_save_failure_between_steps_rolls_back(self):
+        # takeover_ip のあとの手順の「実行中」の印を保存できなくても、その手順の失敗として巻き戻す
+        self.snaps()
+        self.ip_show = b'inet MAIN_IP/24'
+        real = failover.state.write_json
+
+        def flaky(path, obj, *a, **kw):
+            if Path(path) == failover.progress_path(self.cfg):
+                steps = {x['key']: x['status'] for x in obj['steps']}
+                if steps.get('start_app') == 'running' and obj['state'] == 'running':
+                    raise OSError('disk full')
+            return real(path, obj, *a, **kw)
+        with mock.patch.object(failover.state, 'write_json', flaky):
+            p = self.go()
+        c = self.r.calls
+        self.assertEqual(p['state'], 'failed')
+        self.assertIn(['ip', 'addr', 'del', 'MAIN_IP/24', 'dev', 'eth0'], c)
+        self.assertTrue(any(x[-3:] == COMPOSE_STOP for x in c))
+        self.assertIn(TIMERS_START, c)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('<@x>', self.sent[0])
+        self.assertFalse(self.cfg.active_file.exists())
+
+    def test_failed_notice_resent_after_sigterm(self):
+        self.snaps()
+        self.health = False
+        self._install_sigterm()
+        got = []
+
+        def send(text):
+            if not got and not getattr(self, '_slept', False):
+                self._slept = True
+                self._sigterm_later(0.2)
+                time.sleep(5)  # ここで止められる
+            got.append(text)
+            return True
+        self.alerts = AlertBook(self.cfg.state_dir / 'alerts.json', send, mention='<@x>')
+        p = self.go()
+        self.assertEqual(p['state'], 'failed')
+        self.assertEqual(len(got), 1)
+        self.assertIn('<@x>', got[0])
+        self.assertIn('レジを起動する', got[0])
 
     def test_rollback_failure_does_not_stop(self):
         self.snaps()

@@ -333,7 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     helps = {
         'tick': '毎分の見張りと写し取り', 'restore-check': '最新の写しを戻せるか確かめる',
         'offsite': '店の外へバックアップを送る', 'failover-run': '予備機へ切り替える（systemd から）',
-        'boot': '再起動後の復帰', 'demote': 'メイン機を戻したあと、予備機を待機へ戻す',
+        'boot': '再起動後の復帰', 'demote': '予備機を待機へ戻す（レジを止め MAIN_IP を外す。メイン機を MAIN_IP に戻す前に行う）',
         'web': '切り替えページを出す', 'root-probe': '（内部）状態を JSON で返す',
         'root-failover': '（内部）標準入力の暗証番号で切り替えを依頼する',
         'set-pin': '暗証番号を決める', 'pause': '通知を一時停止する', 'resume': '通知を再開する',
@@ -342,7 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name in SUBCOMMANDS:
         sp = sub.add_parser(name, help=helps[name], description=helps[name])
         if name == 'demote':
-            sp.add_argument('--yes', action='store_true', help='メイン機を戻したあとに付ける')
+            sp.add_argument('--yes', action='store_true', help='README「メイン機へ戻す」の手順③で、メイン機を MAIN_IP に戻す前に付ける')
         if name == 'pause':
             sp.add_argument('minutes', type=_minutes, metavar='分', help='1〜1440')
     return p
@@ -354,7 +354,8 @@ def main(argv=None) -> int:
     if args.sub == 'check-config':
         return cmd_check_config(args.config)
     if args.sub == 'demote' and not args.yes:
-        print('メイン機へ戻したあとに --yes を付けて実行してください', file=sys.stderr)
+        print('予備機のレジを止め、メイン機のアドレス（MAIN_IP）を外します。メイン機を MAIN_IP に戻す前に、'
+              'README「メイン機へ戻す」の手順③として --yes を付けて実行してください', file=sys.stderr)
         return 2
     try:
         cfg = load_config(Path(args.config))
