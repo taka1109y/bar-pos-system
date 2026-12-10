@@ -1,4 +1,6 @@
 import { Component } from 'react';
+// 2026-12-10: 再読み込みの前にサーバの応答を確かめる（落ちている間に再読み込みすると、自動では戻らないため）
+import { isServerUp, waitForServer } from '../utils/serverCheck';
 
 // アプリ全体のエラーバウンダリ。
 // レンダリング中の例外を捕捉し、真っ白画面を防ぐ。
@@ -22,6 +24,9 @@ export default class ErrorBoundary extends Component {
     super(props);
     this.state = { hasError: false, giveUp: false };
     this._timer = null;
+    // 2026-12-10: サーバの応答を待っている間（再読み込みの前）は true。画面が閉じられたら待つのをやめる
+    this.state = { ...this.state, waitingServer: false };
+    this._cancelled = false;
   }
 
   static getDerivedStateFromError() {
@@ -49,20 +54,49 @@ export default class ErrorBoundary extends Component {
     if (giveUp) {
       this.setState({ giveUp: true });
     } else {
-      this._timer = setTimeout(() => window.location.reload(), RELOAD_DELAY_MS);
+      // 旧: this._timer = setTimeout(() => window.location.reload(), RELOAD_DELAY_MS);
+      // 2026-12-10: 再読み込みはサーバの応答を確かめてから行う（落ちている間に再読み込みすると、ホーム画面の
+      // アイコンから開いた iPad はブラウザのエラー画面で止まり、自動では戻らないため）
+      this._timer = setTimeout(() => this.reloadWhenServerUp(), RELOAD_DELAY_MS);
     }
   }
 
   componentWillUnmount() {
     if (this._timer) clearTimeout(this._timer);
+    // 2026-12-10: 画面が閉じられたらサーバの応答を待つのをやめる
+    this._cancelled = true;
   }
+
+  // 2026-12-10: サーバが応答してから再読み込みする。応答しない間は5秒ごとに確かめ直し、画面は「待っています」に変える
+  reloadWhenServerUp = async () => {
+    const ok = await waitForServer({
+      check: () => isServerUp(),
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      onWaiting: () => { if (!this._cancelled) this.setState({ waitingServer: true }); },
+      isCancelled: () => this._cancelled,
+    });
+    if (ok) window.location.reload();
+  };
 
   handleManualReload = () => {
     try { sessionStorage.removeItem('eb_reloads'); } catch (_) { /* noop */ }
-    window.location.reload();
+    // 旧: window.location.reload();
+    // 2026-12-10: 手で押したときも、サーバが応答してから再読み込みする（理由は上と同じ）
+    this.reloadWhenServerUp();
   };
 
   render() {
+    // 2026-12-10: サーバの応答を待っている間の表示（つながり次第、自動で開き直す）。
+    // 手で押した再読み込みでもここへ来るので、giveUp の表示より先に見る
+    if (this.state.waitingServer) {
+      return (
+        <FullScreen>
+          <div className="w-10 h-10 border-4 border-slate-200 border-t-primary-500 rounded-full animate-spin" />
+          <span className="text-sm text-slate-500">サーバとつながるのを待っています…</span>
+          <span className="text-xs text-slate-400">つながり次第、自動で開き直します</span>
+        </FullScreen>
+      );
+    }
     if (this.state.giveUp) {
       return (
         <FullScreen>
