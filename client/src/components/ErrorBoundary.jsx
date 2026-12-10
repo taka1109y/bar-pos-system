@@ -61,6 +61,12 @@ export default class ErrorBoundary extends Component {
     }
   }
 
+  // 2026-12-10: 開発時の StrictMode は、画面に出した直後に同じ部品で componentWillUnmount → componentDidMount を呼ぶ。
+  // ここで戻さないと、開発中はエラー後の再読み込みが一度も走らない（本番は付け外しをしないので影響しない）
+  componentDidMount() {
+    this._cancelled = false;
+  }
+
   componentWillUnmount() {
     if (this._timer) clearTimeout(this._timer);
     // 2026-12-10: 画面が閉じられたらサーバの応答を待つのをやめる
