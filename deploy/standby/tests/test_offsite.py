@@ -52,7 +52,7 @@ class OffsiteTest(unittest.TestCase):
         self.assertEqual(r.calls[0], ['restic', 'backup', '--tag', 'bar-pos', '--host', 'bar-pos-standby',
                                       str(self.snap), str(self.cfg.uploads_dir)])
         self.assertEqual(r.calls[1], ['restic', 'forget', '--tag', 'bar-pos', '--host', 'bar-pos-standby',
-                                      '--keep-daily', '90', '--prune'])
+                                      '--group-by', 'host,tags', '--keep-daily', '90', '--prune'])
         for kw in r.kwargs:
             self.assertEqual(kw['timeout'], 3600)
             self.assertTrue(kw['clean_env'])
@@ -109,6 +109,17 @@ class OffsiteTest(unittest.TestCase):
         self.assertEqual(res, 'failed')
         self.assertEqual(r.calls, [])
         self.assertEqual(self.sent, [messages.offsite_failed(NOW)])
+
+    def test_env_file_invalid_utf8_alerts(self):
+        self.env_file.write_bytes(b'RESTIC_REPOSITORY=\xff\xfe\n')
+        os.chmod(self.env_file, 0o600)
+        r = self.runner()
+        with self.assertLogs('barstandby.offsite', level='DEBUG') as cm:
+            res = offsite.run_offsite(self.cfg, runner=r, alerts=self.alerts, now=NOW)
+        self.assertEqual(res, 'failed')
+        self.assertEqual(r.calls, [])
+        self.assertEqual(self.sent, [messages.offsite_failed(NOW)])
+        self.assertIn('UnicodeDecodeError', '\n'.join(cm.output))
 
     def test_no_snapshot(self):
         self.snap.unlink()

@@ -54,15 +54,17 @@ def run_offsite(cfg, *, runner, alerts, now) -> str:
 
     try:
         env = load_env(cfg.offsite_env_file)
-    except (ConfigError, OSError) as e:
+    except (ConfigError, OSError, UnicodeError) as e:
         log.error('offsite の env ファイルを読めません: %s', type(e).__name__)
         return fail()
     full_env = {**_BASE_ENV, **env}
     steps = (
         ('backup', ['restic', 'backup', '--tag', 'bar-pos', '--host', 'bar-pos-standby',
                     str(latest.path), str(cfg.uploads_dir)]),
+        # 写しのファイル名は毎日変わる。restic の forget は既定で host,paths ごとに数えるため、
+        # --group-by host,tags が無いと毎回別の組になり --keep-daily 90 が効かず何も消えない
         ('forget', ['restic', 'forget', '--tag', 'bar-pos', '--host', 'bar-pos-standby',
-                    '--keep-daily', '90', '--prune']),
+                    '--group-by', 'host,tags', '--keep-daily', '90', '--prune']),
     )
     for name, argv in steps:
         res = runner.run(argv, timeout=_TIMEOUT, env=full_env, clean_env=True)
