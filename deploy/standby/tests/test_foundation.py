@@ -1,6 +1,8 @@
 """土台（設定・秘密・状態ファイル・外部コマンド・時計）の単体テスト。"""
 import json
 import os
+import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -92,6 +94,17 @@ class FoundationTest(unittest.TestCase):
         dest = self.tmp / 'out.bin'
         r = Runner().run_to_file(['sh', '-c', 'echo hi; echo err >&2'], dest, timeout=5)
         self.assertEqual((r.returncode, dest.read_bytes(), r.stderr), (0, b'hi\n', b'err\n'))
+
+    def test_runner_run_to_file_is_0600(self):
+        # 写しは DB 丸ごと。作った時点から自分だけが読める権限にする（既存ファイルも締め直す）
+        dest = self.tmp / 'new.bin'
+        Runner().run_to_file([sys.executable, '-c', 'print(1)'], dest, timeout=10)
+        self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+        old = self.tmp / 'old.bin'
+        old.write_bytes(b'x')
+        os.chmod(old, 0o644)
+        Runner().run_to_file([sys.executable, '-c', 'print(1)'], old, timeout=10)
+        self.assertEqual(stat.S_IMODE(old.stat().st_mode), 0o600)
 
     def test_md_hm(self):
         self.assertEqual(md_hm(at(2026, 12, 10, 21, 6)), '12/10 21:06')

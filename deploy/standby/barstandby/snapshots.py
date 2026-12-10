@@ -81,6 +81,9 @@ def _clean_stale_parts(cfg, now: datetime) -> None:
 def pull_db(cfg, transport, now: datetime) -> PullOutcome:
     cfg.incoming_dir.mkdir(parents=True, exist_ok=True)
     cfg.snapshots_dir.mkdir(parents=True, exist_ok=True)
+    # 写しは売上・顧客名を含む。mkdir の mode は既存や親には効かないので毎回締める
+    os.chmod(cfg.incoming_dir, 0o700)
+    os.chmod(cfg.snapshots_dir, 0o700)
     try:
         return _pull(cfg, transport, now)
     finally:
@@ -117,6 +120,7 @@ def _pull(cfg, transport, now: datetime) -> PullOutcome:
         # 停電で中身の無い写しが正式名で残らないよう、中身を確実に書いてから名前を変える
         fd = os.open(part, os.O_RDONLY)
         try:
+            os.fchmod(fd, 0o600)  # 運び方がどう書いても、正式名の写しは自分だけが読める
             os.fsync(fd)
         finally:
             os.close(fd)

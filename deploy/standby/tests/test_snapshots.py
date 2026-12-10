@@ -1,6 +1,7 @@
 import errno
 import hashlib
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -121,6 +122,19 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(len(list_snapshots(self.cfg)), 1)
         self.assertEqual(self.parts(), [])
         self.assertEqual(latest(self.cfg).path.read_bytes(), b'PGDMP-fake')
+
+    def test_pull_permissions(self):
+        pull_db(self.cfg, FakeTransport(), NOW)
+        mode = lambda p: stat.S_IMODE(p.stat().st_mode)
+        self.assertEqual(mode(self.cfg.incoming_dir), 0o700)
+        self.assertEqual(mode(self.cfg.snapshots_dir), 0o700)
+        self.assertEqual(mode(latest(self.cfg).path), 0o600)
+
+    def test_pull_tightens_existing_dirs(self):
+        self.cfg.snapshots_dir.mkdir(parents=True)
+        os.chmod(self.cfg.snapshots_dir, 0o755)
+        pull_db(self.cfg, FakeTransport(), NOW)
+        self.assertEqual(stat.S_IMODE(self.cfg.snapshots_dir.stat().st_mode), 0o700)
 
     def test_pull_unchanged_when_lsn_same(self):
         pull_db(self.cfg, FakeTransport(), NOW)

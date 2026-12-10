@@ -40,7 +40,11 @@ class Runner:
     def run_to_file(self, argv, dest: Path, *, timeout, env=None) -> Result:
         """stdout をファイルへ、stderr は受け取る。"""
         try:
-            with open(dest, 'wb') as out:
+            # DB 丸ごとの写しが入るので、作った時点から自分だけが読める権限にする
+            # （既にあるファイルは O_TRUNC でも権限が変わらないので fchmod で締める）
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'wb') as out:
                 p = subprocess.run([str(a) for a in argv], stdout=out, stderr=subprocess.PIPE,
                                    timeout=timeout, env=_environ(env))
             return Result(p.returncode, b'', p.stderr or b'')
