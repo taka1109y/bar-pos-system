@@ -1,0 +1,384 @@
+import json
+import os
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+
+from barstandby import failover
+from barstandby.alerts import AlertBook
+from barstandby.runner import Result
+from barstandby.state import read_json
+from tests.helpers import FakeRunner, at, make_config
+
+OK = Result(0, b'', b'')
+NOW = at(2026, 12, 10, 21, 30)
+PSQL = ['docker', 'exec', '-i', 'bar-pos-postgres', 'psql']
+RESTORE = ['docker', 'exec', '-i', 'bar-pos-postgres', 'pg_restore']
+NAMES = ['20261210T200000_0-1000.dump', '20261210T210000_0-2000.dump']
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.cfg = make_config(self.tmp)
+        self.sent = []
+        self.alerts = AlertBook(self.cfg.state_dir / 'alerts.json',
+                                lambda t: self.sent.append(t) or True, mention='<@x>')
+        self.arp = 0           # arping -D の終了コード
+        self.ip_show = b''     # ip -o -4 addr show の出力
+        self.restore_rc = [0, 0, 0, 0]
+        self.compose_fail = None   # この語を含む compose 呼び出しは失敗
+        self.systemctl_fail = False
+        self.health = True
+        self.ip_del_rc = 0
+        self.stop_rc = 0
+        self.raise_in = None
+
+    def snaps(self, names=NAMES):
+        self.cfg.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        for n in names:
+            (self.cfg.snapshots_dir / n).write_bytes(b'PGDMP')
+
+    def runner(self):
+        def psql(argv, kw):
+            if 'row_to_json' in argv[-1]:
+                if self.raise_in == 'open_tables':
+                    raise OSError('x')
+                return Result(0, json.dumps([{'id': 1, 'name': 'A1'}]).encode(), b'')
+            return OK
+
+        def restore(argv, kw):
+            return Result(self.restore_rc.pop(0), b'', b'')
+
+        def compose(argv, kw):
+            if self.compose_fail and self.compose_fail in argv:
+                return Result(1, b'', b'')
+            return OK
+
+        def systemctl(argv, kw):
+            if self.raise_in == 'systemctl':
+                raise RuntimeError('boom')
+            if self.systemctl_fail and argv[1] == 'start':
+                return Result(1, b'', b'')
+            return OK
+
+        return FakeRunner([
+            (['arping', '-D'], lambda a, k: Result(self.arp, b'', b'')),
+            (['arping', '-U'], OK), (['arping', '-A'], OK),
+            (['systemctl'], systemctl),
+            (['docker', 'compose'], compose),
+            (['docker', 'exec', 'bar-pos-postgres', 'pg_isready'], OK),
+            (PSQL, psql), (RESTORE, restore),
+            (['ip', '-o'], lambda a, k: Result(0, self.ip_show, b'')),
+            (['ip', 'addr', 'add'], OK),
+            (['ip', 'addr', 'del'], lambda a, k: Result(self.ip_del_rc, b'', b'')),
+        ])
+
+    def http(self):
+        self.http_calls = []
+
+        def get(url):
+            self.http_calls.append(url)
+            return self.health
+        return get
+
+    def go(self, runner=None):
+        r = runner or self.runner()
+        self.r = r
+        res = failover.run_failover(self.cfg, runner=r, http_get=self.http(), alerts=self.alerts,
+                                    now_fn=lambda: NOW, sleep=lambda s: None)
+        return res
+
+    def kinds(self):
+        return [' '.join(c[:3]) for c in self.r.calls]
+
+
+class FailoverTest(Base):
+    def test_success_runs_steps_in_order(self):
+        self.snaps()
+        p = self.go()
+        self.assertEqual(p['state'], 'done')
+        c = self.r.calls
+        idx = lambda pred: next(i for i, a in enumerate(c) if pred(a))  # noqa: E731
+        order = [
+            idx(lambda a: a[:2] == ['arping', '-D']),
+            idx(lambda a: a[:2] == ['systemctl', 'stop']),
+            idx(lambda a: a[-3:] == ['up', '-d', 'postgres']),
+            idx(lambda a: 'pg_isready' in a),
+            idx(lambda a: a[-1].startswith('DROP DATABASE')),
+            idx(lambda a: a[-1].startswith('CREATE DATABASE')),
+            idx(lambda a: 'pg_restore' in a),
+            idx(lambda a: 'row_to_json' in a[-1]),
+            idx(lambda a: a[:3] == ['ip', '-o', '-4']),
+            idx(lambda a: a[:3] == ['ip', 'addr', 'add']),
+            idx(lambda a: a[:2] == ['arping', '-U']),
+            idx(lambda a: a[:2] == ['arping', '-A']),
+            idx(lambda a: a[-4:] == ['up', '-d', '--no-build', 'server'] or a[-2:] == ['server', 'client']),
+            idx(lambda a: a[:2] == ['systemctl', 'start']),
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(len(set(order)), len(order))
+        self.assertIn(['systemctl', 'stop', 'bar-pos-standby-tick.timer', 'bar-pos-standby-tick.service',
+                       'bar-pos-standby-restorecheck.timer', 'bar-pos-standby-restorecheck.service'], c)
+        self.assertIn(['ip', 'addr', 'add', 'MAIN_IP/24', 'dev', 'eth0'], c)
+        self.assertEqual([s['status'] for s in p['steps']], ['ok'] * 7)
+        self.assertEqual([s['key'] for s in p['steps']], [k for k, _ in failover.STEPS])
+        self.assertEqual(p['snapshot']['name'], NAMES[1])
+        self.assertEqual(p['open_tables'], [{'id': 1, 'name': 'A1'}])
+        self.assertIsNone(p['error'])
+        act = read_json(self.cfg.active_file, None)
+        self.assertEqual(act['snapshot_name'], NAMES[1])
+        self.assertTrue(act['since'].startswith('2026-12-10T21:30'))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('<@x>', self.sent[0])
+        self.assertFalse(failover.lock_path(self.cfg).exists())
+        self.assertEqual(read_json(failover.progress_path(self.cfg), None), p)
+        self.assertEqual(failover.read_progress(self.cfg), p)
+        self.assertEqual(self.http_calls[0], 'http://127.0.0.1/api/tables')
+
+    def test_aborts_when_main_answers_arp(self):
+        self.snaps()
+        self.arp = 1
+        p = self.go()
+        self.assertEqual((p['state'], p['error']), ('failed', 'safety'))
+        self.assertEqual(self.r.calls, [self.r.calls[0]])
+        self.assertEqual(self.r.calls[0][0], 'arping')
+        self.assertEqual([s['status'] for s in p['steps']], ['failed'] + ['pending'] * 6)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(failover.lock_path(self.cfg).exists())
+        self.assertFalse(self.cfg.active_file.exists())
+
+    def test_aborts_when_arp_unknown(self):
+        self.snaps()
+        self.arp = 2
+        p = self.go()
+        self.assertEqual((p['state'], p['error']), ('failed', 'safety'))
+        self.assertFalse(any(c[0] == 'ip' for c in self.r.calls))
+        self.assertFalse(any(c[:2] == ['arping', '-U'] for c in self.r.calls))
+
+    def test_refuses_when_active(self):
+        self.cfg.state_dir.mkdir(parents=True)
+        self.cfg.active_file.write_text('{}')
+        r = self.runner()
+        p = self.go(r)
+        self.assertEqual(p, {'error': 'already_active'})
+        self.assertEqual(r.calls, [])
+        self.assertFalse(failover.lock_path(self.cfg).exists())
+        self.assertIsNone(failover.read_progress(self.cfg))
+
+    def test_second_run_refused_while_locked(self):
+        lock = failover.lock_path(self.cfg)
+        lock.parent.mkdir(parents=True)
+        lock.write_text(str(os.getpid()))  # 生きているプロセス（自分）
+        r = self.runner()
+        p = self.go(r)
+        self.assertEqual(p, {'error': 'in_progress'})
+        self.assertEqual(r.calls, [])
+        self.assertTrue(lock.exists())
+        self.assertTrue(failover.lock_held(self.cfg))
+
+    def test_stale_lock_is_removed_and_run_proceeds(self):
+        self.snaps()
+        lock = failover.lock_path(self.cfg)
+        lock.parent.mkdir(parents=True)
+        lock.write_text('999999999')  # いるはずのない PID
+        self.assertFalse(failover.lock_held(self.cfg))
+        p = self.go()
+        self.assertEqual(p['state'], 'done')
+        self.assertFalse(lock.exists())
+
+    def test_unreadable_lock_is_in_progress(self):
+        lock = failover.lock_path(self.cfg)
+        lock.parent.mkdir(parents=True)
+        lock.write_text('')
+        self.assertTrue(failover.lock_held(self.cfg))
+        self.assertEqual(self.go(), {'error': 'in_progress'})
+        self.assertTrue(lock.exists())
+
+    def test_lock_held_false_without_lock(self):
+        self.assertFalse(failover.lock_held(self.cfg))
+
+    def test_restore_falls_back_to_previous(self):
+        self.snaps()
+        self.restore_rc = [1, 0]
+        p = self.go()
+        self.assertEqual(p['state'], 'done')
+        self.assertEqual(p['snapshot']['name'], NAMES[0])
+        self.assertEqual(sum(1 for c in self.r.calls if 'pg_restore' in c), 2)
+
+    def test_restore_fails_when_no_snapshot(self):
+        p = self.go()
+        self.assertEqual((p['state'], p['error']), ('failed', 'restore'))
+        self.assertFalse(any(c[:2] == ['ip', 'addr'] for c in self.r.calls))
+
+    def test_restore_fails_after_three_snapshots(self):
+        self.snaps(['20261210T1%d0000_0-100%d.dump' % (i, i) for i in range(4)])
+        self.restore_rc = [1, 1, 1, 1]
+        p = self.go()
+        self.assertEqual(p['error'], 'restore')
+        self.assertEqual(sum(1 for c in self.r.calls if 'pg_restore' in c), 3)
+
+    def test_open_tables_failure_does_not_stop(self):
+        self.snaps()
+        self.raise_in = 'open_tables'
+        p = self.go()
+        self.assertEqual(p['state'], 'done')
+        self.assertEqual(p['open_tables'], [])
+
+    def test_does_not_add_ip_when_already_held(self):
+        self.snaps()
+        self.ip_show = b'2: eth0    inet MAIN_IP/24 brd x scope global eth0\n'
+        p = self.go()
+        self.assertEqual(p['state'], 'done')
+        self.assertFalse(any(c[:3] == ['ip', 'addr', 'add'] for c in self.r.calls))
+        self.assertTrue(any(c[:2] == ['arping', '-U'] for c in self.r.calls))
+
+    def test_app_not_healthy_fails_and_notifies(self):
+        self.snaps()
+        self.health = False
+        p = self.go()
+        self.assertEqual((p['state'], p['error']), ('failed', 'start_app'))
+        self.assertEqual([s['status'] for s in p['steps']][4:], ['failed', 'pending', 'pending'])
+        self.assertLessEqual(len(self.http_calls), 61)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('<@x>', self.sent[0])
+        self.assertIn('レジを起動する', self.sent[0])
+        self.assertFalse(failover.lock_path(self.cfg).exists())
+        self.assertFalse(self.cfg.active_file.exists())
+
+    def test_compose_up_failure_in_start_app(self):
+        self.snaps()
+        self.compose_fail = 'server'
+        p = self.go()
+        self.assertEqual(p['error'], 'start_app')
+        self.assertEqual(self.http_calls, [])
+
+    def test_mark_active_systemctl_failure(self):
+        self.snaps()
+        self.systemctl_fail = True
+        p = self.go()
+        self.assertEqual(p['error'], 'mark_active')
+
+    def test_exception_in_step_clears_lock_and_notifies(self):
+        self.snaps()
+        self.raise_in = 'systemctl'
+        p = self.go()
+        self.assertEqual((p['state'], p['error']), ('failed', 'stop_pull'))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('<@x>', self.sent[0])
+        self.assertFalse(failover.lock_path(self.cfg).exists())
+        self.assertEqual(p['steps'][1]['status'], 'failed')
+
+    def test_done_even_if_notify_fails(self):
+        self.snaps()
+        self.alerts.send = lambda t: False
+        p = self.go()
+        self.assertEqual(p['state'], 'done')
+
+    def test_read_progress_broken(self):
+        failover.progress_path(self.cfg).parent.mkdir(parents=True)
+        failover.progress_path(self.cfg).write_text('{broken')
+        self.assertIsNone(failover.read_progress(self.cfg))
+
+
+class BootTest(Base):
+    def boot(self, r=None):
+        self.r = r or self.runner()
+        return failover.run_boot(self.cfg, runner=self.r, alerts=self.alerts, now=NOW)
+
+    def activate(self):
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.active_file.write_text('{}')
+
+    def test_standby_when_not_active(self):
+        self.assertEqual(self.boot(), 'standby')
+        self.assertEqual(self.r.calls, [])
+
+    def test_boot_restores_when_main_absent(self):
+        self.activate()
+        self.assertEqual(self.boot(), 'restored')
+        c = self.r.calls
+        self.assertIn(['ip', 'addr', 'add', 'MAIN_IP/24', 'dev', 'eth0'], c)
+        self.assertTrue(any(a[:2] == ['arping', '-U'] for a in c))
+        self.assertEqual(c[-1][-3:], ['up', '-d', '--no-build'])
+
+    def test_boot_does_not_add_ip_twice(self):
+        self.activate()
+        self.ip_show = b'inet MAIN_IP/24'
+        self.assertEqual(self.boot(), 'restored')
+        self.assertFalse(any(a[:3] == ['ip', 'addr', 'add'] for a in self.r.calls))
+
+    def test_boot_does_not_take_ip_when_main_present(self):
+        self.activate()
+        self.arp = 1
+        self.assertEqual(self.boot(), 'conflict')
+        self.assertFalse(any(a[:2] == ['ip', 'addr'] for a in self.r.calls))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('<@x>', self.sent[0])
+        self.assertTrue(self.alerts.is_active('ip_conflict'))
+
+    def test_boot_unknown_arp_is_conflict(self):
+        self.activate()
+        self.arp = 2
+        self.assertEqual(self.boot(), 'conflict')
+        self.assertFalse(any(a[:2] == ['ip', 'addr'] for a in self.r.calls))
+
+
+class DemoteTest(Base):
+    def demote(self):
+        self.r = self.runner()
+        return failover.run_demote(self.cfg, runner=self.r, alerts=self.alerts, now=NOW)
+
+    def activate(self):
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.active_file.write_text('{}')
+        self.alerts.fire('active_on_standby', 'x', NOW)
+        self.sent.clear()
+
+    def test_demote(self):
+        self.activate()
+        self.ip_show = b'inet MAIN_IP/24'
+        self.demote()
+        c = self.r.calls
+        self.assertEqual(c[0][-3:], ['stop', 'server', 'client'])
+        self.assertIn(['ip', 'addr', 'del', 'MAIN_IP/24', 'dev', 'eth0'], c)
+        self.assertFalse(self.cfg.active_file.exists())
+        self.assertTrue((self.cfg.state_dir / 'active.json.ended-20261210T213000').exists())
+        self.assertFalse(self.alerts.is_active('active_on_standby'))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_demote_skips_del_when_ip_not_held(self):
+        self.activate()
+        self.demote()
+        self.assertFalse(any(a[:3] == ['ip', 'addr', 'del'] for a in self.r.calls))
+        self.assertFalse(self.cfg.active_file.exists())
+
+    def test_demote_requires_active(self):
+        self.r = self.runner()
+        with self.assertRaises(RuntimeError):
+            failover.run_demote(self.cfg, runner=self.r, alerts=self.alerts, now=NOW)
+        self.assertEqual(self.r.calls, [])
+
+    def test_demote_stop_failure_keeps_active(self):
+        self.activate()
+        self.compose_fail = 'stop'
+        with self.assertRaises(RuntimeError):
+            self.demote()
+        self.assertTrue(self.cfg.active_file.exists())
+        self.assertFalse(any(a[:2] == ['ip', 'addr'] for a in self.r.calls))
+
+    def test_demote_ip_del_failure_keeps_active(self):
+        self.activate()
+        self.ip_show = b'inet MAIN_IP/24'
+        self.ip_del_rc = 2
+        with self.assertRaises(RuntimeError):
+            self.demote()
+        self.assertTrue(self.cfg.active_file.exists())
+        self.assertTrue(self.alerts.is_active('active_on_standby'))
+
+
+if __name__ == '__main__':
+    unittest.main()
