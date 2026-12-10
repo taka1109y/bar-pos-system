@@ -17,8 +17,8 @@ import time
 import unittest
 from pathlib import Path
 
-from barstandby import pin
-from barstandby.__main__ import (SUBCOMMANDS, install_sigterm_as_exception, known_hosts_has,
+from barstandby import failover, pin
+from barstandby.__main__ import (SUBCOMMANDS, _notifier, install_sigterm_as_exception, known_hosts_has,
                                  read_attempt)
 
 ROOT = Path(__file__).resolve().parent.parent  # deploy/standby
@@ -36,7 +36,7 @@ def cli(*args, conf=None, input=None):
     if conf is not None:
         argv += ['--config', str(conf)]
     r = subprocess.run(argv + list(args), cwd=ROOT, capture_output=True, text=True,
-                       input=input, timeout=60)
+                       input=input, timeout=60, start_new_session=True)  # 端末（/dev/tty）から getpass が読まないように
     return r
 
 
@@ -115,7 +115,7 @@ class UnitFilesTest(unittest.TestCase):
         self.assertNotIn('UMask', unit('bar-pos-standby-web.service'))
         self.assertIn('TimeoutStartSec=7500\n', unit('bar-pos-standby-offsite.service'))
         self.assertIn('TimeoutStopSec=120\n', unit('bar-pos-standby-failover.service'))
-        self.assertIn('TimeoutStartSec=300\n', unit('bar-pos-standby-boot.service'))
+        self.assertIn('TimeoutStartSec=420\n', unit('bar-pos-standby-boot.service'))
 
     def test_web_unit_user_and_no_nonewprivileges(self):
         web = unit('bar-pos-standby-web.service')
@@ -187,14 +187,28 @@ class CliTest(unittest.TestCase):
         before = signal.getsignal(signal.SIGTERM)
         previous = install_sigterm_as_exception()
         try:
-            with self.assertRaises(Exception) as cm:
+            with self.assertRaises(failover.Terminated) as cm:
                 os.kill(os.getpid(), signal.SIGTERM)
                 time.sleep(0.05)  # 受け手が動く時間
-            self.assertNotIsInstance(cm.exception, (KeyboardInterrupt, SystemExit))
+            self.assertNotIsInstance(cm.exception, Exception)  # 広い except に握られない
             os.kill(os.getpid(), signal.SIGTERM)  # 2回目は無視（ここで例外が出ないこと）
         finally:
             signal.signal(signal.SIGTERM, previous)
         self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+    def test_notifier_survives_broken_secrets(self):
+        import logging
+        from barstandby.config import load_config
+        with tempfile.TemporaryDirectory() as d:
+            conf = write_env(Path(d))
+            (Path(d) / 'secrets.conf').write_bytes(b'[discord]\nwebhook_url = \xff\xfe\n')
+            os.chmod(Path(d) / 'secrets.conf', 0o600)
+            cfg = load_config(conf)
+            with self.assertLogs('barstandby.cli', level=logging.WARNING):
+                secrets, book = _notifier(cfg)
+                self.assertFalse(book.send('x'))
+            self.assertIsNone(secrets)
+            self.assertEqual(book.mention, '')
 
     def test_known_hosts_plain_and_hashed(self):
         with tempfile.TemporaryDirectory() as d:

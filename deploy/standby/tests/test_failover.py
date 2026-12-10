@@ -1,12 +1,16 @@
 import json
 import logging
 import os
+import signal
 import tempfile
+import threading
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
 
 from barstandby import failover
+from barstandby.__main__ import install_sigterm_as_exception
 from barstandby.alerts import AlertBook
 from barstandby.runner import Result
 from barstandby.state import read_json
@@ -324,6 +328,37 @@ class RollbackTest(Base):
         self.assertFalse(self.cfg.active_file.exists())
         self.assertEqual(len(self.sent), 1)
         self.assertIn('<@x>', self.sent[0])
+
+    def test_sigterm_during_http_get_still_rolls_back(self):
+        # systemd の時間切れ（SIGTERM）が「例外を握る所」の最中に来ても、握りつぶされず巻き戻しに進む
+        self.snaps()
+        self.ip_show = b'inet MAIN_IP/24'
+        timers = []
+
+        def slow_get(url):
+            timers.append(threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)))
+            timers[0].start()
+            try:
+                time.sleep(5)
+            except Exception:  # noqa: BLE001 probe.http_ok と同じ広い except の形
+                return False
+            return True
+
+        previous = install_sigterm_as_exception()
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        r = self.runner()
+        self.r = r
+        p = failover.run_failover(self.cfg, runner=r, http_get=slow_get, alerts=self.alerts,
+                                  now_fn=lambda: NOW, sleep=lambda s: None)
+        self.assertEqual(len(timers), 1)  # 握りつぶされず、1回目で手順が失敗扱いになる
+        self.assertEqual((p['state'], p['error']), ('failed', 'start_app'))
+        self.assertTrue(self.has(lambda c: c[-3:] == COMPOSE_STOP))
+        self.assertIn(['ip', 'addr', 'del', 'MAIN_IP/24', 'dev', 'eth0'], r.calls)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('<@x>', self.sent[0])
+        self.assertIn('レジを起動する', self.sent[0])
+        self.assertFalse(self.cfg.active_file.exists())
+        self.assertFalse(failover.lock_path(self.cfg).exists())
 
     def test_rollback_failure_does_not_stop(self):
         self.snaps()

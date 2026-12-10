@@ -33,6 +33,11 @@ _TAKEOVER_INDEX = 3
 logger = logging.getLogger('barstandby.failover')
 
 
+class Terminated(BaseException):
+    """systemd に止められた（SIGTERM）。BaseException にするのは、手順の途中の広い `except Exception`
+    （http_ok など）に握りつぶされず、run_failover の手順の except まで届かせるため。"""
+
+
 class _StepFailed(Exception):
     """手順の失敗。理由は短い名前（'ip show exit:1' など）だけ。argv・出力・IP は入れない。"""
 
@@ -272,7 +277,7 @@ def run_failover(cfg, *, runner, http_get, alerts, now_fn, sleep=time.sleep) -> 
             save()
             try:
                 _FUNCS[entry['key']](ctx)
-            except Exception as e:  # noqa: BLE001 どんな例外でもその手順の失敗（文面は型名だけ）
+            except (Exception, Terminated) as e:  # noqa: BLE001 どんな例外・時間切れの停止でもその手順の失敗（文面は型名だけ）
                 reason = str(e) if isinstance(e, _StepFailed) else type(e).__name__
                 logger.warning('切り替えの手順 %s が失敗しました（%s）', entry['key'], reason)
                 entry['status'], entry['at'] = 'failed', clock.iso(now_fn())

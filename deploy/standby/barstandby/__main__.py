@@ -35,12 +35,8 @@ def read_attempt(stream) -> str:
     return stream.readline(64).rstrip('\r\n')
 
 
-class Terminated(Exception):
-    """systemd に止められた（SIGTERM）。切り替えの手順の失敗として扱わせるため Exception の子にする。"""
-
-
 def install_sigterm_as_exception():
-    """1回目の SIGTERM は例外にし、2回目からは無視する。元の受け手を返す。
+    """1回目の SIGTERM は failover.Terminated にし、2回目からは無視する。元の受け手を返す。
 
     切り替えの途中で時間切れ（TimeoutStartSec）になっても、run_failover の巻き戻しと
     失敗の通知・印の削除を走らせるため。巻き戻しの最中に再び例外で割り込まれないよう2回目は無視する。
@@ -51,7 +47,7 @@ def install_sigterm_as_exception():
         if fired:
             return
         fired.append(True)
-        raise Terminated('SIGTERM')
+        raise failover.Terminated('SIGTERM')
 
     return signal.signal(signal.SIGTERM, handler)
 
@@ -90,7 +86,7 @@ def _load_secrets_quietly(cfg):
         return load_secrets(cfg.secrets_file)
     except ConfigError as e:
         log.warning('秘密のファイルを使えません（%s）。通知なしで続けます', e)
-    except OSError as e:
+    except Exception as e:  # noqa: BLE001 文字コードの誤りなども含め、値を出さず型名だけ。通知なしで続ける
         log.warning('秘密のファイルを読めません（%s）。通知なしで続けます', type(e).__name__)
     return None
 
@@ -149,8 +145,13 @@ def cmd_offsite(cfg, args) -> int:
 def cmd_failover_run(cfg, args) -> int:
     install_sigterm_as_exception()
     _, book = _notifier(cfg)
-    result = failover.run_failover(cfg, runner=Runner(), http_get=probe.http_ok, alerts=book,
-                                   now_fn=clock.now)
+    try:
+        result = failover.run_failover(cfg, runner=Runner(), http_get=probe.http_ok, alerts=book,
+                                       now_fn=clock.now)
+    except failover.Terminated:
+        # 手順の外で止められた（traceback は出さない）
+        log.error('切り替えが systemd に止められました')
+        return 1
     if 'error' in result:
         log.error('切り替えを始められませんでした（%s）', result['error'])
         return 1

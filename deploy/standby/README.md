@@ -26,7 +26,7 @@
 - 毎分（tick）: メイン機のレジが生きているか見て、DB と画像の写しを取ります。
 - 毎時30分（restore-check）: 最新の写しを確認用の DB に実際に戻して、戻せることを確かめます。
 - 毎朝7:30（offsite）: 最新の写しを店の外（restic）へ送ります。
-- 切り替え（failover-run）: 店の人が切り替えページ（`http://STANDBY_IP:8080/`）で暗証番号を入れると始まります。メイン機がいると確かめられないときは、何があっても切り替えません（同じ IP が2台にあると店が止まるため）。
+- 切り替え（failover-run）: 店の人が切り替えページ（`http://STANDBY_IP:8080/`）で暗証番号を入れると始まります。メイン機がいないと確かめられないときは、何があっても切り替えません（同じ IP が2台にあると店が止まるため）。
 - 起動時（boot）: 予備機が本番中に再起動したら、IP とレジを戻します。
 
 ## 2 置き場所と権限
@@ -34,6 +34,7 @@
 | 何 | 場所 | 権限 |
 |---|---|---|
 | コマンド | `/usr/local/sbin/bar-pos-standby` | 0755 root |
+| 写し出しスクリプト（本番中の写し取りが自分の DB から写すのに使う） | `/usr/local/sbin/bar-pos-export` | 0755 root |
 | コード | `/usr/local/lib/bar-pos-standby/barstandby/` | root が書ける・他は読むだけ |
 | 設定 | `/etc/bar-pos-standby/standby.conf` | 0640 root:barstandby（切り替えページが読む） |
 | 秘密（Discord と見張りサービス） | `/etc/bar-pos-standby/secrets.conf` | 0600 root |
@@ -57,7 +58,7 @@
 4. 予備機が途中で切った DB の書き出しのあと、メイン機の postgres に `pg_dump` が残っていないこと。メイン機で `pg_stat_activity` を見ます（計画③の試験で確かめます）。
 
    ```
-   docker exec bar-pos-postgres psql -U bar -d bardb -c "SELECT pid, state, query_start, left(query, 40) FROM pg_stat_activity WHERE query ILIKE '%pg_dump%' OR application_name = 'pg_dump';"
+   docker exec bar-pos-postgres psql -U bar -d bardb -c "SELECT pid, state, query_start, left(query, 40) FROM pg_stat_activity WHERE (query ILIKE '%pg_dump%' OR application_name = 'pg_dump') AND pid <> pg_backend_pid();"
    ```
 
 ### 毎時の「戻せるか」の確認について
@@ -122,12 +123,15 @@ sudo bar-pos-standby set-pin     # 4〜8桁の数字を2回聞かれる（画面
 
 ### 切り替えが失敗したとき
 
-切り替えが失敗したら、IP とレジは巻き戻されます。それでも IP が予備機に残っていたら、確かめて外します。
+切り替えが失敗したら、IP とレジは巻き戻されます。それでも IP が予備機に残っていたら、外します。**外す前に必ず** `sudo bar-pos-standby status` を見て、`mode` が `standby`（本番中ではない）ことを確かめてください。本番中（`active`）に外すと、営業中のレジにつながらなくなります。
 
 ```
+sudo bar-pos-standby status
 ip -o -4 addr show dev eth0
-sudo ip addr del MAIN_IP/24 dev eth0     # MAIN_IP が表示された場合だけ
+sudo ip addr del MAIN_IP/24 dev eth0     # MAIN_IP が表示され、status が standby のときだけ
 ```
+
+`eth0` と `/24` は、`standby.conf` の `interface`・`prefix_len` に合わせます。
 
 切り替えページの「前回の切り替えは失敗しました」の表示は `/run` にあるので、予備機を再起動すると消えます。
 
@@ -135,61 +139,90 @@ sudo ip addr del MAIN_IP/24 dev eth0     # MAIN_IP が表示された場合だ�
 
 店の外ではなく、予備機の中の世代から戻します。誤ってデータを消したときなどに、その直前の写しへ戻す方法です。メイン機の DB を書き換えるので、デプロイ条件（営業時間外・バックアップとリストアの確認・ロールバック手順の承認・1コマンドずつ承認）に従います。
 
-1. 予備機で写しを選びます。名前は時刻順です。
+作業の前に通知を止めます（終わったら再開）。
+
+```
+sudo bar-pos-standby pause 60
+```
+
+1. 予備機で写しを選びます。写しのフォルダは root だけが読めるので `sudo` を付けます。名前は時刻順です。
 
    ```
-   ls -l /var/lib/bar-pos-standby/snapshots/
+   sudo ls -l /var/lib/bar-pos-standby/snapshots/
    ```
 
-2. 選んだ写しを、メイン機へ写します（`<export-user>` ではなく、メイン機の管理ユーザーで）。
+2. 選んだ写しを、自分のホームへ写します。`sudo scp` は使えません（root の鍵は写し出し専用に絞ってあり、メイン機の管理ユーザーとしては入れません）。
 
    ```
-   scp /var/lib/bar-pos-standby/snapshots/<選んだファイル> <メイン機の管理ユーザー>@MAIN_IP:/tmp/
+   sudo install -m 0600 -o "$USER" /var/lib/bar-pos-standby/snapshots/<選んだ写し> ~/restore.dump
+   scp ~/restore.dump <admin-user>@MAIN_IP:/tmp/restore.dump
    ```
 
-3. メイン機で、`pg_restore` で戻します（アプリを止めてから。事前に現在の DB のバックアップを取ること）。
+3. メイン機で、アプリを止めてから `pg_restore` で戻します（事前に現在の DB のバックアップを取ること）。コマンドの細部は計画③で実機に合わせて確かめます。
 
    ```
    docker compose stop server
-   docker compose exec -T postgres pg_restore -U bar -d bardb --clean --if-exists < /tmp/<選んだファイル>
+   docker compose exec -T postgres pg_restore -U bar -d bardb --clean --if-exists < /tmp/restore.dump
    docker compose start server
    ```
 
-4. 動作を確かめて、`/tmp` の写しを消します。
+4. 動作を確かめたら、予備機の `~/restore.dump` とメイン機の `/tmp/restore.dump` の両方を消します。通知を再開します。
+
+   ```
+   rm ~/restore.dump
+   sudo bar-pos-standby resume
+   ```
 
 ## 7 店の外のバックアップから戻す
 
-メイン機も予備機も使えないときの最後の手段です。店の外（restic）に毎朝7:30の写しがあります。写しのファイル名は日ごとに違うので、先に名前を確かめます。
+メイン機も予備機も使えないときの最後の手段です。店の外（restic）に毎朝7:30の写しがあります。
 
-設定は `/etc/bar-pos-standby/offsite.env` にあります（保存先とパスワードのファイルの場所。値はここには書きません）。シェルに読み込むには、root で次のようにします。
+**事前の準備**: restic の保存先・鍵・パスワードは、予備機のほかに、オーナーのパスワード管理（または封をした紙）にも控えておきます。予備機が壊れたときに、予備機の `/etc/bar-pos-standby/offsite.env` と `restic-password` は読めません。値そのものはこのファイルには書きません。
+
+予備機が使えないときは、手元の PC に restic を入れ、その控えから環境変数を作って使います（`RESTIC_REPOSITORY` と `RESTIC_PASSWORD_FILE` またはパスワード、保存先の鍵の変数。名前は `offsite.env` と同じです）。
+
+写しのファイル名は日ごとに違うので、先に名前を確かめます。
 
 ```
-sudo -s
-set -a; . /etc/bar-pos-standby/offsite.env; set +a
 restic snapshots                         # 世代の一覧（id と日時）
 restic ls <id>                           # その世代の中のファイル名を確かめる
-restic restore <id> --target /tmp/restore --include <確かめたファイルの道>
-exit
+restic restore <id> --target ./restore --include <確かめたファイルの道>
 ```
 
-取り出した DB の写しを、6 と同じ要領で `pg_restore` します。画像は `uploads` フォルダごと戻せます。
+予備機がまだ動いていて自分で戻すだけなら、root で `set -a; . /etc/bar-pos-standby/offsite.env; set +a` と打てば、同じ変数を読み込めます。
+
+取り出した DB の写しを、6 と同じ要領で `pg_restore` します。画像は `uploads` のフォルダごと戻せます。
 
 ## 8 メイン機へ戻す
 
-予備機で営業を続けたあと、メイン機へ戻す流れです。急がず、営業時間外にやります。
+予備機で営業を続けたあと、メイン機へ戻す流れです。**閉店後**にやります。順番を変えると、IP がぶつかる・データが抜けるので、必ずこの順で行います。実機で確かめる所は計画③で確かめます。
 
-1. メイン機を直す・作り直す（このあいだ、メイン機は LAN につながない。IP がぶつかるため）。
-2. 予備機の最新の DB と画像を、メイン機へ移す（6 と同じ要領の `pg_restore`）。
-3. 予備機のレジを止め、予備機が持っている `MAIN_IP` を外し、メイン機を LAN につなぐ。これは次のコマンドがやります。
+作業の前に通知を止めます（終わったら再開）。一時停止中は「予備機を待機に戻しました」は送られません。
+
+```
+sudo bar-pos-standby pause 120
+```
+
+1. 直した（または替えた）メイン機を、`MAIN_IP` ではない仮の IP（`MAIN_TEMP_IP`）で用意します。LAN につないでよいのは、仮の IP のときだけです。`MAIN_IP` のまま LAN につなぐと、予備機と IP がぶつかります。
+2. 予備機の最新のデータ（DB と画像）を、仮の IP のメイン機へ移します。
+   - DB: 予備機の写しの最新を使うか、予備機の DB から書き出します（6 の要領。移す先は `MAIN_TEMP_IP`）。営業が終わったあとの最新の状態を使ってください。
+   - 画像: `/var/lib/bar-pos-standby/uploads` の中身を、メイン機の `uploads` に写します。
+   - LAN で写せないときは、USB メモリで運んでもかまいません。
+3. 予備機で、レジを止めて `MAIN_IP` を外します。`--yes` は「メイン機へ戻す準備ができた」ことの確認で、付けないと何もせず終了コード 2 で終わります。
 
    ```
    sudo bar-pos-standby demote --yes
    ```
 
-   `--yes` は「メイン機へ戻したあと」であることの確認です。付けないと何もせず、終了コード 2 で終わります。失敗したら理由が出ます。本番中の印は残るので、直してもう一度実行できます。
-4. 「予備機を待機に戻しました。」の通知を確かめ、メイン機のレジが動くことを確かめる。
+   これがやるのは、レジの停止・`MAIN_IP` の解除・本番中の印の移動だけです。メイン機をつなぐ作業はしません。失敗したら理由が出ます。本番中の印は残るので、直してもう一度実行できます。
+4. メイン機の IP を `MAIN_TEMP_IP` から `MAIN_IP` に直して起動し、レジが動くことを確かめます（手順3のあとにやってください。先にやると IP がぶつかります）。
+5. 予備機で `sudo bar-pos-standby status` を見て、待機に戻っていること（`mode` が `standby`）と、写し取りが通っていること（`last_pull_ok_at` が新しいこと）を確かめます。最後に通知を再開します。
+
+   ```
+   sudo bar-pos-standby resume
+   ```
 
 注意:
 
-- メイン機を作り直したときは、メイン機のホスト鍵が変わっています。予備機の `/etc/bar-pos-standby/ssh/known_hosts` を新しいホスト鍵に直してください。直さないと写し取りが止まり、「写し取りが失敗しています」の通知が出ます（`check-config` の「メイン機のホスト鍵」でも確かめられます）。
+- メイン機を作り直したときは、メイン機のホスト鍵が変わっています。予備機の `/etc/bar-pos-standby/ssh/known_hosts` を新しいホスト鍵に直してください。直さないと写し取りが止まり、「写し取りが失敗しています」の通知が出ます。`check-config` の「メイン機のホスト鍵」は `MAIN_IP` の行があるかだけを見ます。鍵が正しいかは、写し取りが通ること（`status` の `last_pull_ok_at` が新しいこと）で確かめます。
 - 切り替え中は、開発機から `fetch-prod-snapshot.sh` を流さないでください。`MAIN_IP` を予備機が名乗っていて、ホスト鍵が違うため止まります。
