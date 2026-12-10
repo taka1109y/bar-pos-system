@@ -118,7 +118,7 @@
 | `files.secrets` / `files.pin` / `files.offsite_env` | `secrets_file` / `pin_file` / `offsite_env_file`（Path） | `/etc/bar-pos-standby/secrets.conf` / `…/pin.json` / `…/offsite.env` |
 | `keep.all_hours` / `hourly_hours` / `daily_days` / `day_boundary_hour` | `keep_all_hours` / `keep_hourly_hours` / `keep_daily_days` / `day_boundary_hour` | `2` / `48` / `30` / `9` |
 | `alerts.main_down_after` / `remind_minutes` / `pull_stale_minutes` / `disk_free_min_pct` | 同名 | `3` / `60` / `5` / `15` |
-| `intervals.image_sync_minutes` / `restore_check_minutes` | 同名 | `10` / `60` |
+| `intervals.image_sync_minutes` | 同名 | `10` |
 | `pin.max_failures` / `pin.lock_minutes` | `pin_max_failures` / `pin_lock_minutes` | `5` / `5` |
 
   - 派生（property）: `snapshots_dir`・`incoming_dir`・`uploads_dir`・`state_dir`（`data_dir` の下の同名）、`active_file`（`state_dir/'active.json'`）、`main_health_url`（`f'http://{main_ip}/api/tables'`）、`compose_argv`（`['docker', 'compose', '-p', compose_project, '--project-directory', str(repo_dir), '-f', str(repo_dir/'docker-compose.yml'), '-f', str(repo_dir/'deploy/standby/compose.standby.yml')]`）
@@ -352,7 +352,7 @@ def test_message_copy(self):
   - `db.open_tables(runner, cfg, dbname) -> list[dict]`（`{"id", "name", "guest_count", "total", "last_order"}`。SQL は下）
   - `db.server_version_num(runner, cfg) -> int | None`
   - `restorecheck.CheckOutcome(kind: str, name=None, counts=None, reason=None)`（`'ok'|'failed'|'skipped'`）
-  - `restorecheck.run_restore_check(cfg, runner, alerts, now) -> CheckOutcome` — 最新の写しが前回確かめたものと同じか、前回から `restore_check_minutes` 分たっていなければ skipped。それ以外は `check_db_name` を作り直して戻し、件数を取る。合格は「`pg_restore` の終了コード0・5つの件数がそろう・`tables >= 1` かつ `system_settings >= 1`」。`state_dir/'restorecheck.json'`（`last_checked_name`・`last_checked_at`・`last_result`・`counts`）に残し、`restore_check_failed` を fire／合格で clear（`restore_check_ok()`）
+  - `restorecheck.run_restore_check(cfg, runner, alerts, now) -> CheckOutcome` — 写しが無いか、最新の写しが前回確かめたものと同じなら skipped（間隔は timer が決める＝毎時30分。経過時間では飛ばさない：timer のずれで前回から59分台でも確かめる）。それ以外は `check_db_name` を作り直して戻し、件数を取る。合格は「`pg_restore` の終了コード0・5つの件数がそろう・`tables >= 1` かつ `system_settings >= 1`」。`state_dir/'restorecheck.json'`（`last_checked_name`・`last_checked_at`・`last_result`・`counts`）に残し、`restore_check_failed` を fire／合格で clear（`restore_check_ok()`）
 
 ```sql
 SELECT COALESCE(json_agg(row_to_json(x) ORDER BY x.id), '[]'::json) FROM (
@@ -374,6 +374,7 @@ def test_restore_streams_file(self):           # argv の最後が '--exit-on-er
 def test_check_ok_clears_alert(self)
 def test_check_failed_fires_once(self)
 def test_check_skipped_when_already_checked(self)
+def test_check_runs_on_new_snapshot_59_minutes_later(self):  # 前回の確かめから59分でも、新しい写しがあれば確かめる
 def test_check_requires_rows(self):            # tables が0 → failed
 ```
 
@@ -420,7 +421,7 @@ def test_truncated_dump_fails_restore(self):  # 写しの後ろ半分を切っ�
 - 毎分の順番（各手順を try/except で包み、失敗しても次へ進む。例外はログに型名だけ）:
   1. 待機中だけ: `http_get(cfg.main_health_url)`。続けて失敗した回数を数え、`main_down_after` 回で `main_down`（mention・`remind_minutes` ごとに `main_down_remind`）、成功で clear（`main_up(now)`）
   2. 写し取り: `pull_db`。new・unchanged なら `last_pull_ok_at = now`。`now - (last_pull_ok_at または first_seen_at) >= pull_stale_minutes` 分で `pull_failing`（60分ごと）、成功で clear（`pull_ok()`）
-  3. 待機中だけ・`image_sync_minutes` ごと: `call('status')` を `main_status` に残す。メイン機の空きが `disk_free_min_pct` 未満で `disk_low_main`、版が `standby_commit` と違えば `version_mismatch`、`db.server_version_num` がメイン機より小さければ `pg_too_old`（いずれも24時間ごと・戻れば clear）。続けて `sync_images`
+  3. 待機中だけ・前回から `image_sync_minutes` 分たったとき（毎分の処理のずれで1回抜けないよう30秒の余裕を見る）: `call('status')` を `main_status` に残す。メイン機の空きが `disk_free_min_pct` 未満で `disk_low_main`、版が `standby_commit` と違えば `version_mismatch`、`db.server_version_num` がメイン機より小さければ `pg_too_old`（いずれも24時間ごと・戻れば clear）。続けて `sync_images`
   4. `retention.prune`
   5. 予備機の見張り: 空き（`disk_low_standby`）、`read_text('/proc/mounts')` と `['journalctl', '-k', '-p', 'err', '--since', '-15min', '--no-pager', '-q', '-o', 'cat']` で `storage_error`（24時間ごと）、`arp_present(cfg.standby_ip)` が True なら `ip_conflict('予備機の IP')`（mention・60分ごと）。本番中は `main_ip` も確かめる（`メイン機の IP`）
   6. 本番中だけ: `active_on_standby` を `silent_first=True`・24時間ごとに fire
@@ -526,7 +527,7 @@ def test_demote(self)
 - Consumes: `pin`（Task 9）、`failover.read_progress`・`lock_path`（Task 10）、`probe`（Task 8）、`snapshots.latest`（Task 3）
 - Produces:
   - `root_helper.probe(cfg, *, runner, http_get, now) -> dict`: `{"mode": "standby"|"active", "main": {"http_ok": bool, "arp_present": bool|null}, "snapshot": {"name", "taken_at"}|null, "last_pull_ok_at": iso|null, "standby_commit": str|null, "main_status": {...}|null, "failover": <進み具合>|null, "pin_locked_until": iso|null, "active": <active.json>|null}`（`last_pull_ok_at` は tick.json から。本番中はメイン機を確かめない）
-  - `root_helper.request_failover(cfg, *, runner, http_get, attempt: str, now) -> dict`（`{"accepted": bool, "reason": str}`）。順に: 本番中→`already_active`／lock あり→`in_progress`／`check_pin` が ok 以外→`bad_pin`・`locked`・`not_set`（先に照合するので、メイン機が動いていても間違いは数える）／メイン機のレジが応答→`main_up`／ARP が True→`main_present`・None→`main_unknown`／写しが無い→`no_snapshot`／通れば `['systemctl', 'start', '--no-block', 'bar-pos-standby-failover.service']` で `ok`
+  - `root_helper.request_failover(cfg, *, runner, http_get, attempt: str, now) -> dict`（`{"accepted": bool, "reason": str}`）。暗証番号の照合は `pin.check_pin(cfg.pin_file, cfg.state_dir/'pin_failures.json', attempt, now, max_failures=cfg.pin_max_failures, lock_minutes=cfg.pin_lock_minutes)`（`probe` の `pin_locked_until` も同じファイルを `pin.locked_until` で読む）。順に: 本番中→`already_active`／lock あり→`in_progress`／`check_pin` が ok 以外→`bad_pin`・`locked`・`not_set`（先に照合するので、メイン機が動いていても間違いは数える）／メイン機のレジが応答→`main_up`／ARP が True→`main_present`・None→`main_unknown`／写しが無い→`no_snapshot`／通れば `['systemctl', 'start', '--no-block', 'bar-pos-standby-failover.service']` で `ok`
   - `web.page_state(status: dict, now, stale_minutes: int) -> dict`（`{"key", "message", "button": bool, "snapshot_line": str|None, "warnings": [str], "after": dict|None}`。上の「切り替えページの文面」の表のとおり）
   - `web.make_server(cfg, host: str, port: int) -> ThreadingHTTPServer`
     - `GET /` → `page.html`。`GET /api/status` → root の `root-probe` を呼び `{"page": page_state(...), "status": ...}`。2秒以内は前の結果を返し、`root-probe` が動いている間に来た要求はその結果を待って同じものを返す（arping を同時に2つ走らせない）。`POST /api/failover` → `Content-Type: application/json` 以外は 415、本文は256バイトまで・`{"pin": "<数字>"}`、`root-failover` を呼んで PIN は標準入力だけで渡す（引数に入れない）。ほかは 404
@@ -601,6 +602,7 @@ def test_success_clears_alert(self)
 - Consumes: すべて
 - Produces: `python3 -m barstandby [--config PATH] <sub>`（既定 `/etc/bar-pos-standby/standby.conf`）。sub: `tick`・`restore-check`・`offsite`・`failover-run`・`boot`・`demote --yes`・`web`・`root-probe`・`root-failover`・`set-pin`・`pause <分>`・`resume`・`status`・`check-config`。ログは標準エラー（journald が受ける）
   - `root-failover` は標準入力の1行を PIN にして `request_failover` の JSON を、`root-probe` と `status` は `probe` の JSON を標準出力へ。`set-pin` は getpass で2回聞いて一致したら保存
+  - `web` は `0.0.0.0` の `web_port` で待つ（店の LAN のノート PC から `http://STANDBY_IP:8080/` で開くため）
   - 通知を使うサブコマンド（`tick`・`restore-check`・`offsite`・`failover-run`・`boot`・`demote`）は、`AlertBook(cfg.state_dir/'alerts.json', send, mention=secrets.discord_mention)` を作る。`send` は Webhook があれば `notify.send_discord(url, msg)`、無ければ何も送らず False（ログに「通知先が未設定」とだけ出す）。`pause`・`resume` も同じファイルを使う
   - `check-config` は項目ごとに `OK`／`NG（理由）` だけを出し（値は出さない）、NG があれば終了コード1。項目: 設定ファイル・秘密ファイルの権限・Discord・見張りサービス・暗証番号・店の外のバックアップの設定・SSH の鍵・メイン機のホスト鍵
 - ユニット（固定値）:
@@ -612,7 +614,7 @@ def test_success_clears_alert(self)
   - web: `User=barstandby`・`Group=barstandby`・`ExecStart=… web`・`Restart=always`・`RestartSec=2`。`NoNewPrivileges` は付けない（sudo が動かなくなる）
   - sudoers（コメント以外は1行）: `barstandby ALL=(root) NOPASSWD: /usr/local/sbin/bar-pos-standby root-probe, /usr/local/sbin/bar-pos-standby root-failover`
   - `compose.standby.yml`: server の `/app/uploads` と client の `/usr/share/nginx/html/uploads` を、`/var/lib/bar-pos-standby/uploads` のバインドに差し替える（compose は同じコンテナ内の道の volumes を上書きで置き換える。この道を変えるときは `data_dir` も合わせる、とコメントに書く）
-- `README.md` の節（オーナー向け）: 1 何をしているか（図）／2 置き場所と権限／3 通知の一覧（上の表）／4 通知を一時停止する（`sudo bar-pos-standby pause 60`・`resume`。デプロイの前に）／5 状態を見る（`status`・`check-config`）／6 世代から戻す（誤操作の前へ。`/var/lib/bar-pos-standby/snapshots/` から選んでメイン機へ写し、`pg_restore`。デプロイ条件に従う）／7 店の外のバックアップから戻す（`restic snapshots`・`restic restore`）／8 メイン機へ戻す（spec §9 の流れと `demote --yes`。切り替え中は開発機から `fetch-prod-snapshot.sh` を流さない＝`MAIN_IP` のホスト鍵が違って止まる）。予備機の作り方・デプロイ手順への追記・スタッフ向けの紙は計画③
+- `README.md` の節（オーナー向け）: 1 何をしているか（図）／2 置き場所と権限／3 通知の一覧（上の表）／4 通知を一時停止する（`sudo bar-pos-standby pause 60`・`resume`。デプロイの前に）／5 状態を見る（`status`・`check-config`）／6 世代から戻す（誤操作の前へ。`/var/lib/bar-pos-standby/snapshots/` から選んでメイン機へ写し、`pg_restore`。デプロイ条件に従う）／7 店の外のバックアップから戻す（`restic snapshots`・`restic restore`）／8 メイン機へ戻す（spec §9 の流れと `demote --yes`。メイン機を作り直したときは予備機の `known_hosts` を新しいホスト鍵に直す＝直さないと写し取りが止まって通知が出る。切り替え中は開発機から `fetch-prod-snapshot.sh` を流さない＝`MAIN_IP` のホスト鍵が違って止まる）。予備機の作り方・デプロイ手順への追記・スタッフ向けの紙は計画③
 
 - [ ] **Step 1: テストを書く**
 
@@ -633,7 +635,7 @@ def test_check_config_hides_values(self):     # 秘密に 'SECRETTOKEN' → 出�
 - 予備機の準備（Ubuntu 24.04・時刻帯と NTP・Docker・リポジトリ・メイン機と同じイメージ・postgres の版）、`barstandby` ユーザー、ファイルの配置、ユニットの有効化、`set-pin`、秘密の入力（ユーザー自身）、既存の `bar-pos-healwatch` を予備機にも入れる（spec §6「healwatch と同じ見張りも動かす」）
 - 予備機の上で、全テストを Python 3.12 で流す。arping の終了コード・`ip`・systemd・sudo・compose の上書きの効き方（`docker inspect` の Mounts）を確かめ、ダミーのデータで写し取りから切り替えまでを通す
 - `STANDBY_IP` の選定（メイン機の設定を読むのは了承のうえ）と、IP の引き継ぎで端末が乗り換えるかの試験（spec §12）
-- メイン機への写し出しの受け口の設置（承認・デプロイ条件）、`pg_dump` の所要時間の計測、本番データへの接続
+- メイン機への写し出しの受け口の設置（承認・デプロイ条件）、`pg_dump` の所要時間と写しの大きさの計測、営業中と休みの日に写しが何分おきにできるか（SD カードへの書き込み量の見積り。サーバの定期処理は暴落の終了確認の読み取りだけで、空いている時間は DB に書き込まない見込み）、本番データへの接続
 - Healthchecks（周期1分・猶予）と Discord の設定、restic の保存先と `restic init`、店の外から戻す練習
 - 予備機の作り直し方・デプロイ手順（`deploy/README.md`）への予備機の追記・スタッフ向けの紙の手順書・機械のラベル・ノート PC のショートカット
 - 計画①の画面の変更のデプロイと、本番での切り替えの練習
