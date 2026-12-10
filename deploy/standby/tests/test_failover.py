@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import tempfile
 import unittest
@@ -20,6 +21,10 @@ NAMES = ['20261210T200000_0-1000.dump', '20261210T210000_0-2000.dump']
 
 class Base(unittest.TestCase):
     def setUp(self):
+        # 警告ログが端末に出ないよう、受け皿を付ける（assertLogs は自分の受け皿で受ける）
+        quiet = logging.NullHandler()
+        logging.getLogger('barstandby.failover').addHandler(quiet)
+        self.addCleanup(logging.getLogger('barstandby.failover').removeHandler, quiet)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
@@ -36,6 +41,7 @@ class Base(unittest.TestCase):
         self.ip_del_rc = 0
         self.stop_rc = 0
         self.raise_in = None
+        self.arp_seq = None    # 指定すると arping -D の終了コードを順に返す
 
     def snaps(self, names=NAMES):
         self.cfg.snapshots_dir.mkdir(parents=True, exist_ok=True)
@@ -66,7 +72,7 @@ class Base(unittest.TestCase):
             return OK
 
         return FakeRunner([
-            (['arping', '-D'], lambda a, k: Result(self.arp, b'', b'')),
+            (['arping', '-D'], lambda a, k: Result(self.arp_seq.pop(0) if self.arp_seq else self.arp, b'', b'')),
             (['arping', '-U'], OK), (['arping', '-A'], OK),
             (['systemctl'], systemctl),
             (['docker', 'compose'], compose),
@@ -112,6 +118,7 @@ class FailoverTest(Base):
             idx(lambda a: a[-1].startswith('CREATE DATABASE')),
             idx(lambda a: 'pg_restore' in a),
             idx(lambda a: 'row_to_json' in a[-1]),
+            max(i for i, a in enumerate(c) if a[:2] == ['arping', '-D'] and i < idx(lambda a: a[:3] == ['ip', '-o', '-4'])),
             idx(lambda a: a[:3] == ['ip', '-o', '-4']),
             idx(lambda a: a[:3] == ['ip', 'addr', 'add']),
             idx(lambda a: a[:2] == ['arping', '-U']),
@@ -121,6 +128,7 @@ class FailoverTest(Base):
         ]
         self.assertEqual(order, sorted(order))
         self.assertEqual(len(set(order)), len(order))
+        self.assertEqual(sum(1 for a in c if a[:2] == ['arping', '-D']), 2)
         self.assertIn(['systemctl', 'stop', 'bar-pos-standby-tick.timer', 'bar-pos-standby-tick.service',
                        'bar-pos-standby-restorecheck.timer', 'bar-pos-standby-restorecheck.service'], c)
         self.assertIn(['ip', 'addr', 'add', 'MAIN_IP/24', 'dev', 'eth0'], c)
@@ -282,6 +290,103 @@ class FailoverTest(Base):
         failover.progress_path(self.cfg).parent.mkdir(parents=True)
         failover.progress_path(self.cfg).write_text('{broken')
         self.assertIsNone(failover.read_progress(self.cfg))
+
+
+TIMERS_START = ['systemctl', 'start', 'bar-pos-standby-tick.timer', 'bar-pos-standby-restorecheck.timer']
+COMPOSE_STOP = ['stop', 'server', 'client']
+
+
+class RollbackTest(Base):
+    def has(self, pred):
+        return any(pred(c) for c in self.r.calls)
+
+    def test_recheck_arp_true_fails_takeover(self):
+        self.snaps()
+        self.arp_seq = [0, 1]
+        with self.assertLogs('barstandby.failover', level='WARNING') as lg:
+            p = self.go()
+        self.assertEqual((p['state'], p['error']), ('failed', 'takeover_ip'))
+        self.assertFalse(self.has(lambda c: c[:3] == ['ip', 'addr', 'add']))
+        self.assertFalse(self.has(lambda c: c[:2] == ['arping', '-U']))
+        self.assertIn(TIMERS_START, self.r.calls)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_start_app_failure_rolls_back(self):
+        self.snaps()
+        self.health = False
+        self.ip_show = b'inet MAIN_IP/24'
+        p = self.go()
+        self.assertEqual(p['error'], 'start_app')
+        self.assertTrue(self.has(lambda c: c[-3:] == COMPOSE_STOP))
+        self.assertIn(['ip', 'addr', 'del', 'MAIN_IP/24', 'dev', 'eth0'], self.r.calls)
+        self.assertIn(TIMERS_START, self.r.calls)
+        self.assertFalse(failover.lock_path(self.cfg).exists())
+        self.assertFalse(self.cfg.active_file.exists())
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('<@x>', self.sent[0])
+
+    def test_rollback_failure_does_not_stop(self):
+        self.snaps()
+        self.health = False
+        self.ip_show = b'inet MAIN_IP/24'
+        self.ip_del_rc = 1
+        self.compose_fail = 'stop'
+        with self.assertLogs('barstandby.failover', level='WARNING') as lg:
+            p = self.go()
+        self.assertEqual(p['state'], 'failed')
+        self.assertIn(TIMERS_START, self.r.calls)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(any('巻き戻し' in m for m in lg.output))
+
+    def test_restore_failure_only_restarts_timers(self):
+        p = self.go()  # 写しが無い
+        self.assertEqual(p['error'], 'restore')
+        self.assertFalse(self.has(lambda c: c[-3:] == COMPOSE_STOP))
+        self.assertFalse(self.has(lambda c: c[:3] == ['ip', 'addr', 'del']))
+        self.assertIn(TIMERS_START, self.r.calls)
+
+    def test_safety_failure_does_no_rollback(self):
+        self.arp = 1
+        p = self.go()
+        self.assertEqual(p['error'], 'safety')
+        self.assertEqual(len(self.r.calls), 1)
+        self.assertNotIn(TIMERS_START, self.r.calls)
+
+    def test_mark_active_failure_keeps_ip_and_app(self):
+        self.snaps()
+        self.systemctl_fail = True
+        p = self.go()
+        self.assertEqual(p['error'], 'mark_active')
+        self.assertTrue(self.cfg.active_file.exists())
+        self.assertFalse(self.has(lambda c: c[-3:] == COMPOSE_STOP))
+        self.assertFalse(self.has(lambda c: c[:3] == ['ip', 'addr', 'del']))
+
+    def test_failure_is_logged_with_key_and_reason_only(self):
+        self.snaps()
+        self.health = False
+        with self.assertLogs('barstandby.failover', level='WARNING') as lg:
+            self.go()
+        text = '\n'.join(lg.output)
+        self.assertIn('start_app', text)
+        self.assertIn('app not healthy', text)
+        for secret in ('MAIN_IP', 'docker', '/api/tables'):
+            self.assertNotIn(secret, text)
+
+    def test_step_exception_logs_type_name(self):
+        self.snaps()
+        self.raise_in = 'systemctl'
+        with self.assertLogs('barstandby.failover', level='WARNING') as lg:
+            self.go()
+        self.assertIn('RuntimeError', '\n'.join(lg.output))
+        self.assertNotIn('boom', '\n'.join(lg.output))
+
+    def test_restore_snapshot_failure_logged(self):
+        self.snaps()
+        self.restore_rc = [1, 0]
+        with self.assertLogs('barstandby.failover', level='WARNING') as lg:
+            self.go()
+        self.assertIn(NAMES[1], '\n'.join(lg.output))
+        self.assertIn('exit:1', '\n'.join(lg.output))
 
 
 class BootTest(Base):

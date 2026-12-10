@@ -4,6 +4,7 @@
 決して IP を名乗らない。切り替えは systemd のサービスとして走り、切り替えページは
 進み具合のファイル（progress_path）だけを見て店の人に見せる。
 """
+import logging
 import os
 import time
 from datetime import timedelta
@@ -26,10 +27,19 @@ _TIMERS = ['bar-pos-standby-tick.timer', 'bar-pos-standby-restorecheck.timer']
 _HEALTH_URL = 'http://127.0.0.1/api/tables'
 _HEALTH_TIMEOUT_S = 120
 _MAX_SNAPSHOT_TRIES = 3
+_STOP_PULL_INDEX = 1
+_TAKEOVER_INDEX = 3
+
+logger = logging.getLogger('barstandby.failover')
 
 
 class _StepFailed(Exception):
-    pass
+    """手順の失敗。理由は短い名前（'ip show exit:1' など）だけ。argv・出力・IP は入れない。"""
+
+
+def _check(res, name) -> None:
+    if res.returncode != 0:
+        raise _StepFailed(f'{name} exit:{res.returncode}')
 
 
 def progress_path(cfg):
@@ -107,15 +117,13 @@ def _holds_ip(runner, cfg, dev=True) -> bool:
     if dev:
         argv += ['dev', cfg.interface]
     res = runner.run(argv, timeout=10)
-    if res.returncode != 0:
-        raise _StepFailed('ip show')
+    _check(res, 'ip show')
     return f'inet {cfg.main_ip}/' in res.stdout.decode('utf-8', 'replace')
 
 
 def _add_ip(runner, cfg) -> None:
-    res = runner.run(['ip', 'addr', 'add', f'{cfg.main_ip}/{cfg.prefix_len}', 'dev', cfg.interface], timeout=10)
-    if res.returncode != 0:
-        raise _StepFailed('ip add')
+    _check(runner.run(['ip', 'addr', 'add', f'{cfg.main_ip}/{cfg.prefix_len}', 'dev', cfg.interface],
+                      timeout=10), 'ip add')
 
 
 def _take_ip(runner, cfg, dev=True) -> None:
@@ -126,29 +134,31 @@ def _take_ip(runner, cfg, dev=True) -> None:
 
 def _step_safety(ctx) -> None:
     if probe.arp_present(ctx['runner'], ctx['cfg'], ctx['cfg'].main_ip) is not False:
-        raise _StepFailed('main is present or unknown')
+        raise _StepFailed('arp not absent')
 
 
 def _step_stop_pull(ctx) -> None:
-    res = ctx['runner'].run(['systemctl', 'stop', *_TICK_UNITS], timeout=60)
-    if res.returncode != 0:
-        raise _StepFailed('systemctl stop')
+    _check(ctx['runner'].run(['systemctl', 'stop', *_TICK_UNITS], timeout=60), 'systemctl stop')
 
 
 def _restore_one(runner, cfg, snap) -> bool:
     try:
         db.recreate_database(runner, cfg, cfg.db_name)
-        return db.restore_dump(runner, cfg, snap.path, cfg.db_name).returncode == 0
-    except (db.DbError, OSError):
+        res = db.restore_dump(runner, cfg, snap.path, cfg.db_name)
+    except (db.DbError, OSError) as e:
+        logger.warning('写し %s を戻せませんでした（%s）', snap.name, type(e).__name__)
         return False
+    if res.returncode != 0:
+        logger.warning('写し %s を戻せませんでした（pg_restore exit:%s）', snap.name, res.returncode)
+        return False
+    return True
 
 
 def _step_restore(ctx) -> None:
     runner, cfg, prog = ctx['runner'], ctx['cfg'], ctx['progress']
-    if runner.run(cfg.compose_argv + ['up', '-d', 'postgres'], timeout=180).returncode != 0:
-        raise _StepFailed('compose up postgres')
+    _check(runner.run(cfg.compose_argv + ['up', '-d', 'postgres'], timeout=180), 'compose up postgres')
     if not db.wait_ready(runner, cfg):
-        raise _StepFailed('postgres not ready')
+        raise _StepFailed('wait_ready timeout')
     for snap in snapshots.list_snapshots(cfg)[::-1][:_MAX_SNAPSHOT_TRIES]:
         if _restore_one(runner, cfg, snap):
             prog['snapshot'] = {'name': snap.name, 'taken_at': clock.iso(snap.taken_at)}
@@ -161,14 +171,17 @@ def _step_restore(ctx) -> None:
 
 
 def _step_takeover_ip(ctx) -> None:
+    # restore に時間がかかる間にメイン機が戻っているかもしれないので、名乗る直前にもう一度確かめる
+    # （自分がすでに IP を持つやり直しでも、自分の arping -D には応答が返らないので妨げにならない）
+    if probe.arp_present(ctx['runner'], ctx['cfg'], ctx['cfg'].main_ip) is not False:
+        raise _StepFailed('arp not absent')
     _take_ip(ctx['runner'], ctx['cfg'])
 
 
 def _step_start_app(ctx) -> None:
     runner, cfg = ctx['runner'], ctx['cfg']
-    res = runner.run(cfg.compose_argv + ['up', '-d', '--no-build', 'server', 'client'], timeout=300)
-    if res.returncode != 0:
-        raise _StepFailed('compose up app')
+    _check(runner.run(cfg.compose_argv + ['up', '-d', '--no-build', 'server', 'client'], timeout=300),
+           'compose up')
     start = time.monotonic()
     # 偽の sleep（待たない）を渡されても終わるよう、回数でも止める
     for _ in range(_HEALTH_TIMEOUT_S // 2 + 1):
@@ -191,8 +204,7 @@ def _step_mark_active(ctx) -> None:
         'snapshot_name': snap.get('name'),
         'snapshot_taken_at': snap.get('taken_at'),
     })
-    if ctx['runner'].run(['systemctl', 'start', *_TIMERS], timeout=60).returncode != 0:
-        raise _StepFailed('systemctl start')
+    _check(ctx['runner'].run(['systemctl', 'start', *_TIMERS], timeout=60), 'systemctl start')
 
 
 def _step_notify(ctx) -> None:
@@ -207,6 +219,33 @@ _FUNCS = {
     'takeover_ip': _step_takeover_ip, 'start_app': _step_start_app,
     'mark_active': _step_mark_active, 'notify': _step_notify,
 }
+
+
+def _quiet(name, fn) -> None:
+    """巻き戻しの1コマンド。失敗・例外はログに出して続ける（止めない）。"""
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        reason = str(e) if isinstance(e, _StepFailed) else type(e).__name__
+        logger.warning('巻き戻し %s が失敗しました（%s）', name, reason)
+
+
+def _rollback(ctx, index) -> None:
+    """失敗のあと、中途半端な状態を元へ戻す。本番中の印（active.json）があるときは戻さない。"""
+    runner, cfg = ctx['runner'], ctx['cfg']
+    if index >= _TAKEOVER_INDEX and not cfg.active_file.exists():
+        # 同じ IP が2台に残らないよう、レジを止めて IP を外す
+        _quiet('compose stop', lambda: _check(
+            runner.run(cfg.compose_argv + ['stop', 'server', 'client'], timeout=120), 'compose stop'))
+
+        def drop_ip():
+            if _holds_ip(runner, cfg):
+                _check(runner.run(['ip', 'addr', 'del', f'{cfg.main_ip}/{cfg.prefix_len}',
+                                   'dev', cfg.interface], timeout=10), 'ip del')
+        _quiet('ip del', drop_ip)
+    if index >= _STOP_PULL_INDEX:
+        _quiet('systemctl start', lambda: _check(
+            runner.run(['systemctl', 'start', *_TIMERS], timeout=60), 'systemctl start'))
 
 
 def run_failover(cfg, *, runner, http_get, alerts, now_fn, sleep=time.sleep) -> dict:
@@ -228,16 +267,19 @@ def run_failover(cfg, *, runner, http_get, alerts, now_fn, sleep=time.sleep) -> 
 
     try:
         save()
-        for entry in prog['steps']:
+        for index, entry in enumerate(prog['steps']):
             entry['status'], entry['at'] = 'running', clock.iso(now_fn())
             save()
             try:
                 _FUNCS[entry['key']](ctx)
-            except Exception:  # noqa: BLE001 どんな例外でもその手順の失敗（文面は型名だけ）
+            except Exception as e:  # noqa: BLE001 どんな例外でもその手順の失敗（文面は型名だけ）
+                reason = str(e) if isinstance(e, _StepFailed) else type(e).__name__
+                logger.warning('切り替えの手順 %s が失敗しました（%s）', entry['key'], reason)
                 entry['status'], entry['at'] = 'failed', clock.iso(now_fn())
                 prog['state'], prog['error'] = 'failed', entry['key']
                 prog['finished_at'] = clock.iso(now_fn())
                 save()
+                _rollback(ctx, index)
                 alerts.send_now(messages.failover_failed(entry['label']), mention=True)
                 return prog
             entry['status'], entry['at'] = 'ok', clock.iso(now_fn())
