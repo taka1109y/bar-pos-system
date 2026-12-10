@@ -1,0 +1,15 @@
+[Unit]
+Description=予備機: 再起動後の復帰（本番中だった場合に IP とレジを戻す）
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bar-pos-standby boot
+# 既定の 90 秒では、起動直後の compose up が間に合わず通知なしで止まりうる
+TimeoutStartSec=300
+# 秘密に触れる処理で作るファイルは、自分以外に読ませない
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

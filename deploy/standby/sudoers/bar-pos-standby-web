@@ -1,0 +1,3 @@
+# 切り替えページ（barstandby ユーザー）が root の受け口を呼ぶためだけの許可。引数は固定で、ほかは何も許さない。
+# 置き場所: /etc/sudoers.d/bar-pos-standby-web（0440 root:root。入れる前に visudo -cf で確かめる）
+barstandby ALL=(root) NOPASSWD: /usr/local/sbin/bar-pos-standby root-probe, /usr/local/sbin/bar-pos-standby root-failover

@@ -91,6 +91,11 @@ def _stored(pin_path: Path) -> Optional[dict]:
     return None
 
 
+def is_set(pin_path: Path) -> bool:
+    """暗証番号が保存されているか。check_pin が 'not_set' を返さない条件と同じ（数えない）。"""
+    return _stored(Path(pin_path)) is not None
+
+
 def check_pin(pin_path: Path, lock_path: Path, attempt: str, now: datetime, *,
               max_failures: int, lock_minutes: int) -> str:
     """'ok' | 'bad' | 'locked' | 'not_set'。ロック中は照合も数えもしない。"""

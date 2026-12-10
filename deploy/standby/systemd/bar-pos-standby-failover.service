@@ -1,0 +1,11 @@
+[Unit]
+Description=予備機: メイン機から予備機への切り替え
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bar-pos-standby failover-run
+TimeoutStartSec=600
+# 時間切れの SIGTERM のあとも、巻き戻しと失敗の通知を済ませる時間を残す
+TimeoutStopSec=120
+# 秘密に触れる処理で作るファイルは、自分以外に読ませない
+UMask=0077

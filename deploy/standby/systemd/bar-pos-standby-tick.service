@@ -1,0 +1,9 @@
+[Unit]
+Description=予備機: 毎分の見張りと写し取り
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bar-pos-standby tick
+TimeoutStartSec=55
+# 秘密に触れる処理で作るファイルは、自分以外に読ませない
+UMask=0077

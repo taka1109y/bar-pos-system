@@ -1,0 +1,14 @@
+[Unit]
+Description=予備機: 切り替えページ
+After=network.target
+
+[Service]
+User=barstandby
+Group=barstandby
+ExecStart=/usr/local/sbin/bar-pos-standby web
+Restart=always
+RestartSec=2
+# 権限の昇格を禁じる設定は付けない（sudo で root-probe・root-failover を呼べなくなる）
+
+[Install]
+WantedBy=multi-user.target

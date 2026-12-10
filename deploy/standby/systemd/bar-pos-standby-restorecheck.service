@@ -1,0 +1,9 @@
+[Unit]
+Description=予備機: 写しを戻せるかの確認（毎時）
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bar-pos-standby restore-check
+TimeoutStartSec=900
+# 秘密に触れる処理で作るファイルは、自分以外に読ませない
+UMask=0077
