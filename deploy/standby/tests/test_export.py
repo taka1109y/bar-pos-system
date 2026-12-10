@@ -50,10 +50,11 @@ class ExportTest(unittest.TestCase):
         self.assertTrue(err.rstrip('\n').splitlines()[-1].startswith('BARPOS-EXPORT-OK'))
 
     def test_db_large_dump_hash_matches(self):
-        data = 'x' * 200000
+        # Linux は環境変数1本の長さに上限（128KiB）があるので、64KiB を超え上限未満にする
+        data = 'x' * 100000
         rc, out, err = self.export('db', env=dict(self.env, FAKE_DUMP=data))
         self.assertEqual((rc, out), (0, data.encode()))
-        self.assertIn(f'sha256={hashlib.sha256(data.encode()).hexdigest()} bytes=200000 ', err)
+        self.assertIn(f'sha256={hashlib.sha256(data.encode()).hexdigest()} bytes=100000 ', err)
 
     def test_db_failure_has_no_ok_trailer(self):
         rc, out, err = self.export('db', env=dict(self.env, FAKE_FAIL='pg_dump'))
@@ -112,7 +113,8 @@ class ExportTest(unittest.TestCase):
                 self.assertEqual(rc, 2)
 
     def test_unknown_commands_rejected(self):
-        for cmd in ('', 'bash', 'db; rm -rf /', 'db;', 'lsn extra', 'status x', 'images-manifest x', 'DB'):
+        for cmd in ('', 'bash', 'db; rm -rf /', 'db;', 'lsn extra', 'status x', 'images-manifest x', 'DB',
+                    'lsn ', 'db ', 'status ', 'images-manifest '):
             with self.subTest(cmd=cmd):
                 rc, out, err = self.export(cmd)
                 self.assertEqual((rc, out), (2, b''))

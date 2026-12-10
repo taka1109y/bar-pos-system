@@ -95,6 +95,23 @@ def uploads_dir(s: dict) -> str:
     return d
 
 
+def stream_out(src) -> tuple:
+    """src を 64KiB ずつ読み、stdout へ流しながら (sha256 の16進, バイト数) を数える。
+    成功行の sha256・bytes が流したバイトと必ず一致するよう、db と image で共用する。"""
+    out = sys.stdout.buffer
+    h = hashlib.sha256()
+    n = 0
+    while True:
+        chunk = src.read(CHUNK)
+        if not chunk:
+            break
+        h.update(chunk)
+        n += len(chunk)
+        out.write(chunk)
+    out.flush()
+    return h.hexdigest(), n
+
+
 def cmd_status(s: dict) -> None:
     commit = run_text([s['git'], '-c', f'safe.directory={s["repo_dir"]}', '-C', s['repo_dir'],
                        'rev-parse', 'HEAD'])
@@ -114,9 +131,6 @@ def cmd_lsn(s: dict) -> None:
 
 def cmd_db(s: dict) -> None:
     lsn = read_lsn(s)  # pg_dump より前に読む
-    out = sys.stdout.buffer
-    h = hashlib.sha256()
-    n = 0
     try:
         # pg_dump 自身の stderr は捨てる＝成功の行が必ず stderr の最後になる
         p = subprocess.Popen([s['docker'], 'exec', s['container'], 'pg_dump', '-Fc',
@@ -125,14 +139,7 @@ def cmd_db(s: dict) -> None:
     except OSError:
         raise Failure('pg_dump を始められません')
     try:
-        while True:
-            chunk = p.stdout.read(CHUNK)
-            if not chunk:
-                break
-            h.update(chunk)
-            n += len(chunk)
-            out.write(chunk)
-        out.flush()
+        digest, n = stream_out(p.stdout)
     except BaseException:
         p.kill()
         raise
@@ -141,7 +148,7 @@ def cmd_db(s: dict) -> None:
         rc = p.wait()
     if rc != 0:
         raise Failure('pg_dump が失敗しました')
-    sys.stderr.write(f'BARPOS-EXPORT-OK sha256={h.hexdigest()} bytes={n} lsn={lsn}\n')
+    sys.stderr.write(f'BARPOS-EXPORT-OK sha256={digest} bytes={n} lsn={lsn}\n')
 
 
 def cmd_manifest(s: dict) -> None:
@@ -175,27 +182,17 @@ def cmd_image(s: dict, name: str) -> int:
     with os.fdopen(fd, 'rb') as f:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             return 2  # 通常ファイルだけ
-        h = hashlib.sha256()
-        n = 0
-        out = sys.stdout.buffer
-        while True:
-            chunk = f.read(CHUNK)
-            if not chunk:
-                break
-            h.update(chunk)
-            n += len(chunk)
-            out.write(chunk)
-        out.flush()
-    sys.stderr.write(f'BARPOS-EXPORT-OK sha256={h.hexdigest()} bytes={n}\n')
+        digest, n = stream_out(f)
+    sys.stderr.write(f'BARPOS-EXPORT-OK sha256={digest} bytes={n}\n')
     return 0
 
 
 def main(argv: list) -> int:
     if len(argv) != 1:
         return 2
-    cmd, _, rest = argv[0].partition(' ')
+    cmd, sep, rest = argv[0].partition(' ')
     if cmd in ('status', 'lsn', 'db', 'images-manifest'):
-        if rest:
+        if sep:  # 区切りの空白があれば（残りが空でも）受け付けない＝完全一致のみ
             return 2
     elif cmd == 'image':
         if not safe_name(rest):
