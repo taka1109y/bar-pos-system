@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import socket from '../socket';
+// 2026-12-10: つながり直したときの読み直し（予備機へ切り替わったあとも最新に戻すため）
+import { refreshTableSelect } from '../utils/tableSelectReconnect';
 
 export default function TableSelectPage() {
   const navigate     = useNavigate();
@@ -28,6 +30,14 @@ export default function TableSelectPage() {
       socket.off('table:status_changed', handler);
     };
   }, [tables, queryClient]);
+
+  // 2026-12-10: つながり直したら卓一覧を読み直し、卓のルームも購読し直す（予備機へ切り替わったあとも最新に戻すため）。
+  // 卓一覧がまだ空でも登録されるよう、上の useEffect とは別にする
+  useEffect(() => {
+    const handleReconnect = () => refreshTableSelect(socket, queryClient);
+    socket.on('connect', handleReconnect);
+    return () => socket.off('connect', handleReconnect);
+  }, [queryClient]);
 
   const tableSeat   = tables.filter(t => t.table_type === 'table');
   const counterSeat = tables.filter(t => t.table_type === 'counter');
