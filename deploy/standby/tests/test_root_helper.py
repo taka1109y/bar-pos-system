@@ -82,17 +82,29 @@ class ProbeTest(Base):
         self.assertEqual(self.http_calls, [self.cfg.main_health_url])
 
     def test_probe_broken_files_are_none(self):
+        # UTF-8 でないバイトは、壊れた JSON と同じく「無い」として読む（警告も出さない）
         (self.cfg.state_dir / 'tick.json').write_bytes(b'\xff\xfe\x00')
         (self.cfg.state_dir / 'pin_failures.json').write_bytes(b'\xff\xfe')
         self.cfg.run_dir.mkdir(parents=True)
         failover.progress_path(self.cfg).write_bytes(b'\xff')
-        with self.assertLogs('barstandby.root_helper', 'WARNING') as cm:
+        state.write_json(self.cfg.active_file, {})
+        self.cfg.active_file.write_bytes(b'\xff')
+        with self.assertNoLogs('barstandby.root_helper', 'WARNING'):
             out = root_helper.probe(self.cfg, runner=runner_for(), http_get=self.http(True), now=NOW)
-        self.assertTrue(all('UnicodeDecodeError' in m or 'Error' in m for m in cm.output))
+        self.assertEqual(out['mode'], 'active')
+        self.assertIsNone(out['active'])
         self.assertIsNone(out['last_pull_ok_at'])
         self.assertIsNone(out['main_status'])
         self.assertIsNone(out['pin_locked_until'])
         self.assertIsNone(out['failover'])
+
+    def test_probe_unreadable_file_is_none_with_type_name(self):
+        # 読めない（権限・フォルダなど）ときは、その項目だけ None にして型名だけ残す
+        (self.cfg.state_dir / 'tick.json').mkdir()
+        with self.assertLogs('barstandby.root_helper', 'WARNING') as cm:
+            out = root_helper.probe(self.cfg, runner=runner_for(arp=0), http_get=self.http(False), now=NOW)
+        self.assertIn('IsADirectoryError', '\n'.join(cm.output))
+        self.assertIsNone(out['last_pull_ok_at'])
 
 
 class RequestTest(Base):
@@ -171,6 +183,15 @@ class RequestTest(Base):
         self.set_pin()
         out, _ = self.req(runner=runner_for(arp=0, systemctl=1))
         self.assertEqual(out, {'accepted': False, 'reason': 'start_failed'})
+
+    def test_broken_bytes_failure_record_does_not_block_right_pin(self):
+        self.set_pin()
+        (self.cfg.state_dir / 'pin_failures.json').write_bytes(b'{"failures": "\xff"}')
+        out, r = self.req('1234')
+        self.assertEqual(out, {'accepted': True, 'reason': 'ok'})
+        self.assertEqual(r.calls[-1][:2], ['systemctl', 'start'])
+        self.assertEqual(state.read_json(self.cfg.state_dir / 'pin_failures.json', None),
+                         {'failures': 0, 'locked_until': None})
 
     def test_pin_error_is_refused(self):
         self.set_pin()

@@ -179,6 +179,24 @@ class IsolationTest(TickBase):
         self.assertTrue((self.cfg.state_dir / 'tick.json').exists())
 
 
+class BrokenStateTest(TickBase):
+    def test_broken_bytes_tick_json_does_not_stop_tick(self):
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / 'tick.json').write_bytes(b'\xff\xfe{"main_failures": 2}')
+        self.http_result = False
+        res = self.tk(T0)
+        self.assertEqual((res['main'], res['pull'], res['prune']), ('down', 'new', 'ok'))
+        self.assertEqual(self.state()['main_failures'], 1)  # 壊れた中身は無いものとして数え直す
+        self.assertIn('last_pull_ok_at', self.state())
+
+    def test_broken_bytes_active_json_still_reminds(self):
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.active_file.write_bytes(b'\xff\xfe')
+        res = self.tk(T0)
+        self.assertEqual(res['active'], 'ok')
+        self.assertTrue(self.alerts.is_active('active_on_standby'))
+
+
 class ActiveTest(TickBase):
     def test_active_mode_uses_local_and_skips_main(self):
         write_json(self.cfg.active_file, {'since': '2026-12-11T20:50:00+09:00',

@@ -106,6 +106,14 @@ class FoundationTest(unittest.TestCase):
         self.assertEqual([x.name for x in p.parent.iterdir()], ['a.json'])
         self.assertEqual(state.read_json(self.tmp / 'none.json', 'd'), 'd')
 
+    def test_read_json_broken_bytes_is_default(self):
+        # UTF-8 でないバイト（UnicodeDecodeError）も、壊れた JSON と同じく「無い」として扱う
+        p = self.tmp / 'broken.json'
+        for raw in (b'\xff\xfe\x00', b'{"a": "\xff"}', b'{broken'):
+            with self.subTest(raw=raw):
+                p.write_bytes(raw)
+                self.assertEqual(state.read_json(p, 'd'), 'd')
+
     def test_runner_timeout_is_124(self):
         self.assertEqual(Runner().run(['sleep', '5'], timeout=0.2).returncode, 124)
 

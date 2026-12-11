@@ -6,10 +6,12 @@ from pathlib import Path
 
 
 def read_json(path: Path, default):
+    """無い・壊れている（JSON として読めない・UTF-8 でないバイトがある）ときは default。
+    状態の JSON はすべてここを通して読む（壊れた1つのファイルで、毎分の処理・通知・切り替えが止まらないように）。"""
     try:
         with open(path, encoding='utf-8') as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (FileNotFoundError, ValueError):  # JSONDecodeError も UnicodeDecodeError も ValueError の子
         return default
 
 

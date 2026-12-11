@@ -299,6 +299,11 @@ class FailoverTest(Base):
         failover.progress_path(self.cfg).write_text('{broken')
         self.assertIsNone(failover.read_progress(self.cfg))
 
+    def test_read_progress_broken_bytes(self):
+        failover.progress_path(self.cfg).parent.mkdir(parents=True)
+        failover.progress_path(self.cfg).write_bytes(b'{"state": "\xff"}')
+        self.assertIsNone(failover.read_progress(self.cfg))
+
 
 TIMERS_START = ['systemctl', 'start', 'bar-pos-standby-tick.timer', 'bar-pos-standby-restorecheck.timer']
 COMPOSE_STOP = ['stop', 'server', 'client']

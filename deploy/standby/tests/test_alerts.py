@@ -154,6 +154,13 @@ class AlertBookTest(unittest.TestCase):
         other.resume()
         self.assertTrue(self.book.fire('k', '起きた', T0 + timedelta(minutes=1)))
 
+    def test_broken_bytes_file_still_sends(self):
+        self.book.fire('k', '起きた', T0)
+        self.path.write_bytes(b'{"alerts": {"k": "\xff\xfe"}}')
+        self.assertTrue(self.make().fire('k', '起きた', T0 + timedelta(minutes=1)))
+        self.assertEqual(self.sent, ['起きた', '起きた'])
+        self.assertTrue(self.make().is_active('k'))  # 書き直したファイルは読める
+
     def test_state_survives_restart_and_broken_file(self):
         self.book.fire('k', '起きた', T0)
         self.assertTrue(self.make().is_active('k'))
