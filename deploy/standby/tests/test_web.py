@@ -281,12 +281,13 @@ class WebServerTest(unittest.TestCase):
             code, body = self.post({'pin': '1234'})
         self.assertEqual((code, body), (200, {'accepted': False, 'reason': 'bad_pin'}))
 
-    def test_status_returns_page_and_status(self):
+    def test_status_returns_page_only(self):
+        # 生の状態（締め出しの時刻・写しの名前・版など）は LAN に出さない。ページは page だけを使う
         code, _, body = self.get('/api/status')
         data = json.loads(body)
         self.assertEqual(code, 200)
+        self.assertEqual(list(data), ['page'])
         self.assertEqual(data['page']['key'], 'ready')
-        self.assertEqual(data['status']['mode'], 'standby')
         self.assertEqual(self.calls()[0], {'argv': ['root-probe'], 'stdin': ''})
 
     def test_status_cached_2s(self):
@@ -311,7 +312,7 @@ class WebServerTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'FAKE_EXIT': '1'}):
             _, _, body = self.get('/api/status')
             data = json.loads(body)
-            self.assertEqual((data['page']['key'], data['status']), ('unknown', None))
+            self.assertEqual((data['page']['key'], list(data)), ('unknown', ['page']))
             self.get('/api/status')
         self.assertEqual(len(self.calls()), 1)  # 失敗の結果も2秒は控える
 

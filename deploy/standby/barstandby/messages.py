@@ -125,3 +125,8 @@ def standby_ip_released() -> str:
 
 def boot_failed() -> str:
     return '予備機を再起動しましたが、レジを戻せませんでした。オーナーに連絡してください。'
+
+
+def pin_lockout(until: datetime) -> str:
+    return (f'切り替えページで暗証番号のまちがいが続いたため、{_hm(until)} まで切り替えを受け付けません。'
+            '店の人が入れたものでなければ、店の LAN に知らない端末がつながっていないか確かめてください。')

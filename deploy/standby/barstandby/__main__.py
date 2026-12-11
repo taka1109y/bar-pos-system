@@ -208,8 +208,9 @@ def cmd_root_probe(cfg, args) -> int:
 
 def cmd_root_failover(cfg, args) -> int:
     attempt = read_attempt(sys.stdin)
+    _, alerts = _notifier(cfg)  # 締め出しが始まったときの知らせ用（送れなくても依頼の処理は続ける）
     out = root_helper.request_failover(cfg, runner=Runner(), http_get=probe.http_ok,
-                                       attempt=attempt, now=clock.now())
+                                       attempt=attempt, now=clock.now(), alerts=alerts)
     print(json.dumps(out, ensure_ascii=False))
     return 0
 

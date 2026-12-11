@@ -4,10 +4,12 @@
 暗証番号が合っていても切り替えを始めない。暗証番号はログにも例外にも出さない。
 メイン機が動いている・いるかもしれないあいだは、暗証番号の照合も失敗の数えもしない
 （番号の正否を確かめられないように・わざと間違えて締め出しを続けられないように）。
+締め出しが始まった試しでは、Discord にメンション付きで知らせる（送れなくても答えは変えない）。
 """
 import logging
+from datetime import timedelta
 
-from barstandby import clock, failover, pin, snapshots, state
+from barstandby import clock, failover, messages, pin, snapshots, state
 from barstandby import probe as probe_mod
 
 logger = logging.getLogger('barstandby.root_helper')
@@ -67,8 +69,9 @@ def probe(cfg, *, runner, http_get, now) -> dict:
     }
 
 
-def request_failover(cfg, *, runner, http_get, attempt: str, now) -> dict:
-    result = _decide(cfg, runner=runner, http_get=http_get, attempt=attempt, now=now)
+def request_failover(cfg, *, runner, http_get, attempt: str, now, alerts=None) -> dict:
+    """alerts（send_now を持つ通知の控え）を渡すと、締め出しが始まった試しで知らせる。"""
+    result = _decide(cfg, runner=runner, http_get=http_get, attempt=attempt, now=now, alerts=alerts)
     # 依頼の結果だけをログに残す（暗証番号は出さない）
     logger.info('切り替えの依頼: %s', result['reason'])
     return result
@@ -78,7 +81,19 @@ def _refuse(reason):
     return {'accepted': False, 'reason': reason}
 
 
-def _decide(cfg, *, runner, http_get, attempt, now) -> dict:
+def _notify_lockout(alerts, until) -> None:
+    # 締め出しが始まったことを知らせる（店の人でなければ、店の LAN に不審な端末がいる）。
+    # 送れなくても依頼への答えは変えない（型名だけログ）
+    logger.info('暗証番号の締め出しを始めました（%s まで）', clock.iso(until))
+    if alerts is None:
+        return
+    try:
+        alerts.send_now(messages.pin_lockout(until), mention=True)
+    except Exception as e:  # noqa: BLE001
+        logger.warning('締め出しの知らせを送れません: %s', type(e).__name__)
+
+
+def _decide(cfg, *, runner, http_get, attempt, now, alerts=None) -> dict:
     try:
         if cfg.active_file.exists():
             return _refuse('already_active')
@@ -95,8 +110,12 @@ def _decide(cfg, *, runner, http_get, attempt, now) -> dict:
         verdict = pin.check_pin(cfg.pin_file, _pin_lock_path(cfg), attempt, now,
                                 max_failures=cfg.pin_max_failures,
                                 lock_minutes=cfg.pin_lock_minutes)
+        if verdict == 'lockout':
+            _notify_lockout(alerts, now + timedelta(minutes=cfg.pin_lock_minutes))
         if verdict != 'ok':
-            return _refuse({'bad': 'bad_pin', 'locked': 'locked', 'not_set': 'not_set'}.get(verdict, 'error'))
+            # 締め出しを始めた試しも、答えは「暗証番号が違います」（ページの次の表示で締め出しが出る）
+            return _refuse({'bad': 'bad_pin', 'lockout': 'bad_pin', 'locked': 'locked',
+                            'not_set': 'not_set'}.get(verdict, 'error'))
         if snapshots.latest(cfg) is None:
             return _refuse('no_snapshot')
         res = runner.run(['systemctl', 'start', '--no-block', _UNIT], timeout=30)

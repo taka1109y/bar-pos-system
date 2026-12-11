@@ -144,6 +144,12 @@ class MessagesTest(unittest.TestCase):
         self.assertEqual(messages.standby_ip_released(), '予備機がメイン機の IP を外しました。')
         self.assertEqual(messages.boot_failed(), '予備機を再起動しましたが、レジを戻せませんでした。オーナーに連絡してください。')
 
+    def test_pin_lockout_text(self):
+        self.assertEqual(
+            messages.pin_lockout(at(2026, 12, 10, 21, 13)),
+            '切り替えページで暗証番号のまちがいが続いたため、12/10 21:13 まで切り替えを受け付けません。'
+            '店の人が入れたものでなければ、店の LAN に知らない端末がつながっていないか確かめてください。')
+
     def test_standby_holds_ip_points_to_a_real_readme_heading(self):
         readme = (Path(__file__).resolve().parent.parent / 'README.md').read_text(encoding='utf-8')
         self.assertIn('### 切り替えが失敗したとき\n', readme)

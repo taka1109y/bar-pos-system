@@ -186,7 +186,9 @@ class _Service:
                 status = data if isinstance(data, dict) else None
             except ValueError:  # UnicodeDecodeError・JSONDecodeError
                 status = None
-        return {'page': page_state(status, clock.now(), self.cfg.pull_stale_minutes), 'status': status}
+        # 生の状態（締め出しの時刻・写しの名前・版など）は LAN に返さない。ページは page だけを使い、
+        # 細かい状態は予備機の上で `sudo bar-pos-standby status` を見る
+        return {'page': page_state(status, clock.now(), self.cfg.pull_stale_minutes)}
 
     def get_status(self):
         with self.cond:
@@ -204,7 +206,7 @@ class _Service:
             result = self._probe()
         except Exception as e:  # noqa: BLE001 落ちずに「不明」と答える
             logger.error('状態の確認で例外: %s', type(e).__name__)
-            result = {'page': page_state(None, clock.now(), self.cfg.pull_stale_minutes), 'status': None}
+            result = {'page': page_state(None, clock.now(), self.cfg.pull_stale_minutes)}
         finally:
             with self.cond:
                 self.running = False

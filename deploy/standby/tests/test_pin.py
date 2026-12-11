@@ -51,8 +51,10 @@ class PinTest(unittest.TestCase):
 
     def test_five_failures_lock_for_five_minutes(self):
         pin.set_pin(self.pin_path, '4321')
-        for _ in range(5):
+        for _ in range(4):
             self.assertEqual(self.check('0000'), 'bad')
+        # 5回目は「この試しで締め出しを始めた」（知らせに使う）。照合は失敗のまま
+        self.assertEqual(self.check('0000'), 'lockout')
         self.assertEqual(self.check('4321'), 'locked')
         self.assertEqual(pin.locked_until(self.lock_path, NOW), NOW + timedelta(minutes=5))
         self.assertEqual(self.check('4321', NOW + timedelta(minutes=5)), 'ok')
@@ -68,8 +70,9 @@ class PinTest(unittest.TestCase):
 
     def test_malformed_attempts_count(self):
         pin.set_pin(self.pin_path, '4321')
-        for _ in range(5):
+        for _ in range(4):
             self.assertEqual(self.check('abcd'), 'bad')
+        self.assertEqual(self.check('abcd'), 'lockout')
         self.assertEqual(self.check('4321'), 'locked')
 
     def test_locked_does_not_count(self):

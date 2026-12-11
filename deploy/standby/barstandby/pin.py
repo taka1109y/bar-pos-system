@@ -98,7 +98,10 @@ def is_set(pin_path: Path) -> bool:
 
 def check_pin(pin_path: Path, lock_path: Path, attempt: str, now: datetime, *,
               max_failures: int, lock_minutes: int) -> str:
-    """'ok' | 'bad' | 'locked' | 'not_set'。ロック中は照合も数えもしない。"""
+    """'ok' | 'bad' | 'lockout' | 'locked' | 'not_set'。ロック中は照合も数えもしない。
+
+    'lockout' は、この試しで失敗が上限に達して締め出しを始めた（照合は失敗）。知らせに使う。
+    """
     lock_path = Path(lock_path)
     # 同時に何度も試されても数え漏れないよう、読み・変え・書きを1つのロックで包む
     with _locked(lock_path):
@@ -120,8 +123,9 @@ def check_pin(pin_path: Path, lock_path: Path, attempt: str, now: datetime, *,
             failures = rec['failures'] + 1
             if failures >= max_failures:
                 rec = {'failures': 0, 'locked_until': clock.iso(now + timedelta(minutes=lock_minutes))}
+                result = 'lockout'
             else:
                 rec = {'failures': failures, 'locked_until': None}
-            result = 'bad'
+                result = 'bad'
         state.write_json(lock_path, rec, mode=0o600)
         return result

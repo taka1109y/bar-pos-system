@@ -1,9 +1,10 @@
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from barstandby import clock, failover, pin, root_helper, state
+from barstandby import clock, failover, messages, pin, root_helper, state
 from barstandby.runner import Result
 from barstandby.snapshots import Snapshot
 from tests.helpers import FakeRunner, at, make_config
@@ -107,11 +108,53 @@ class ProbeTest(Base):
         self.assertIsNone(out['last_pull_ok_at'])
 
 
+class SentBook:
+    """send_now だけを持つ通知の控え。fail=True なら送るときに例外を出す。"""
+
+    def __init__(self, fail=False):
+        self.sent = []
+        self.fail = fail
+
+    def send_now(self, message, *, mention=False):
+        if self.fail:
+            raise RuntimeError('送れない')
+        self.sent.append((message, mention))
+        return True
+
+
 class RequestTest(Base):
-    def req(self, attempt='1234', *, runner=None, http=False):
+    def req(self, attempt='1234', *, runner=None, http=False, alerts=None):
         r = runner or runner_for(arp=0)
+        kw = {} if alerts is None else {'alerts': alerts}
         return root_helper.request_failover(self.cfg, runner=r, http_get=self.http(http),
-                                            attempt=attempt, now=NOW), r
+                                            attempt=attempt, now=NOW, **kw), r
+
+    def test_lockout_answers_bad_pin_and_notifies_once_with_mention(self):
+        # 締め出しが始まった試しだけを知らせる（店の人でなければ、店の LAN に不審な端末がいる）
+        self.set_pin()
+        book = SentBook()
+        for _ in range(4):
+            out, _ = self.req('0000', alerts=book)
+            self.assertEqual(out, {'accepted': False, 'reason': 'bad_pin'})
+        self.assertEqual(book.sent, [])
+        out, r = self.req('0000', alerts=book)
+        self.assertEqual(out, {'accepted': False, 'reason': 'bad_pin'})
+        self.assertEqual(book.sent, [(messages.pin_lockout(NOW + timedelta(minutes=5)), True)])
+        self.assertFalse([c for c in r.calls if c[0] == 'systemctl'])
+        out, _ = self.req('1234', alerts=book)
+        self.assertEqual(out, {'accepted': False, 'reason': 'locked'})
+        self.assertEqual(len(book.sent), 1)  # 締め出し中の試しでは送らない
+
+    def test_lockout_notice_failure_keeps_answer_and_lock(self):
+        self.set_pin()
+        book = SentBook(fail=True)
+        for _ in range(4):
+            self.req('0000', alerts=book)
+        with self.assertLogs('barstandby.root_helper', level='WARNING'):
+            out, _ = self.req('0000', alerts=book)
+        self.assertEqual(out, {'accepted': False, 'reason': 'bad_pin'})
+        self.assertEqual(pin.locked_until(self.cfg.state_dir / 'pin_failures.json', NOW),
+                         NOW + timedelta(minutes=5))
 
     def test_already_active_does_not_count_pin(self):
         self.set_pin()

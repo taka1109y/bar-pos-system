@@ -235,6 +235,26 @@ class CliTest(unittest.TestCase):
             self.assertIsNone(secrets)
             self.assertEqual(book.mention, '')
 
+    def test_root_failover_hands_the_alert_book_to_the_request(self):
+        # 締め出しが始まったときに知らせられるよう、通知の控えを依頼の処理へ渡す。標準出力は JSON だけ
+        from unittest import mock
+        from barstandby import __main__ as cli
+        from barstandby.config import load_config
+        with tempfile.TemporaryDirectory() as d:
+            cfg = load_config(write_env(Path(d)))
+            book = object()
+            out = io.StringIO()
+            with mock.patch.object(cli, '_notifier', return_value=(None, book)), \
+                    mock.patch.object(cli.root_helper, 'request_failover',
+                                      return_value={'accepted': False, 'reason': 'bad_pin'}) as req, \
+                    mock.patch.object(cli.sys, 'stdin', io.StringIO('1234\n')), \
+                    mock.patch.object(cli.sys, 'stdout', out):
+                rc = cli.cmd_root_failover(cfg, None)
+        self.assertEqual(rc, 0)
+        self.assertIs(req.call_args.kwargs.get('alerts'), book)
+        self.assertEqual(req.call_args.kwargs['attempt'], '1234')
+        self.assertEqual(json.loads(out.getvalue()), {'accepted': False, 'reason': 'bad_pin'})
+
     def test_known_hosts_plain_and_hashed(self):
         with tempfile.TemporaryDirectory() as d:
             kh = Path(d) / 'known_hosts'
