@@ -36,17 +36,21 @@
 | コマンド | `/usr/local/sbin/bar-pos-standby` | 0755 root |
 | 写し出しスクリプト（本番中の写し取りが自分の DB から写すのに使う） | `/usr/local/sbin/bar-pos-export` | 0755 root |
 | コード | `/usr/local/lib/bar-pos-standby/barstandby/` | root が書ける・他は読むだけ |
+| 設定のフォルダ | `/etc/bar-pos-standby` | 0750 root:barstandby（切り替えページが中の `standby.conf` を読むため） |
 | 設定 | `/etc/bar-pos-standby/standby.conf` | 0640 root:barstandby（切り替えページが読む） |
 | 秘密（Discord と見張りサービス） | `/etc/bar-pos-standby/secrets.conf` | 0600 root |
 | 暗証番号（ハッシュだけ） | `/etc/bar-pos-standby/pin.json` | 0600 root |
 | 店の外のバックアップの設定 | `/etc/bar-pos-standby/offsite.env` | 0600 root |
 | restic のパスワード | `/etc/bar-pos-standby/restic-password` | 0600 root |
+| SSH の鍵のフォルダ | `/etc/bar-pos-standby/ssh` | 0700 root |
 | SSH の鍵 | `/etc/bar-pos-standby/ssh/id_ed25519` | 0600 root |
 | メイン機のホスト鍵 | `/etc/bar-pos-standby/ssh/known_hosts` | 0644 root（他の人が書けないこと） |
 | 写し・画像・状態 | `/var/lib/bar-pos-standby/{snapshots,incoming,uploads,state}` | root |
 | sudoers | `/etc/sudoers.d/bar-pos-standby-web` | 0440 root |
 
 切り替えページは `barstandby` というログインできないユーザーで動き、秘密のファイルは読めません。切り替えページが root の処理を呼ぶときは、sudoers の1行（`root-probe` と `root-failover` だけ）を通ります。
+
+設定（`standby.conf`）の `db_container`・`db_user`・`db_name` は、既定のまま（見本の `standby.conf.example` のとおり）にしてください。本番中の写し取りは、写し出しスクリプト（`/usr/local/sbin/bar-pos-export`）が自分の既定の値で予備機の DB から写します。ここだけ変えると、切り替えで戻す DB と本番中に写す DB が食い違い、本番中の写しが取れなくなるか、別の DB を写します。
 
 ### 安全の確かめ
 
@@ -260,4 +264,8 @@ sudo bar-pos-standby pause 120
 注意:
 
 - メイン機を作り直したときは、メイン機のホスト鍵が変わっています。予備機の `/etc/bar-pos-standby/ssh/known_hosts` を新しいホスト鍵に直してください。直さないと写し取りが止まり、「写し取りが失敗しています」の通知が出ます。`check-config` の「メイン機のホスト鍵」は `MAIN_IP` の行があるかだけを見ます。鍵が正しいかは、写し取りが通ること（`status` の `last_pull_ok_at` が新しいこと）で確かめます。
+- メイン機を作り直した・替えたときは、ホスト鍵と一緒に、メイン機の写し出しの受け口も入れ直してください。入れ直すのは次の3つです。入れ直さないと、写し取りが止まり、5分後から「写し取りが失敗しています」の通知が出続けます（60分ごと）。
+  - 写し出し用ユーザー（`<export-user>`）の `~/.ssh/authorized_keys` の1行（見本は `deploy/standby/main/authorized_keys.example`。予備機の公開鍵を入れます）
+  - `/usr/local/sbin/bar-pos-export`（このリポジトリの `deploy/standby/main/bar-pos-export`。0755 root）
+  - `/etc/sudoers.d/bar-pos-export`（見本は `deploy/standby/main/sudoers.example`。0440 root）
 - 切り替え中は、開発機から `fetch-prod-snapshot.sh` を流さないでください。`MAIN_IP` を予備機が名乗っていて、ホスト鍵が違うため止まります。
