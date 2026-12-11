@@ -41,8 +41,8 @@ def cli(*args, conf=None, input=None):
 
 
 def write_env(tmp: Path, *, webhook=WEBHOOK, ping=PING, secrets_mode=0o600,
-              with_pin=True, known_hosts_text=None) -> Path:
-    """check-config が全部 OK になる一式を tmp に作り、設定ファイルの道を返す。"""
+              with_pin=True, known_hosts_text=None, standby_extra='') -> Path:
+    """check-config が全部 OK になる一式を tmp に作り、設定ファイルの道を返す。standby_extra は [standby] に足す行。"""
     tmp = Path(tmp)
     ssh = tmp / 'ssh'
     ssh.mkdir()
@@ -68,7 +68,7 @@ def write_env(tmp: Path, *, webhook=WEBHOOK, ping=PING, secrets_mode=0o600,
     conf.write_text(
         '[main]\nip = MAIN_IP\nssh_user = <export-user>\n'
         f'ssh_key = {ssh / "id"}\nknown_hosts = {kh}\n'
-        f'[standby]\nip = STANDBY_IP\ndata_dir = {tmp / "data"}\nrun_dir = {tmp / "run"}\n'
+        f'[standby]\nip = STANDBY_IP\ndata_dir = {tmp / "data"}\nrun_dir = {tmp / "run"}\n{standby_extra}'
         f'[files]\nsecrets = {secrets}\npin = {pin_path}\noffsite_env = {env}\n')
     return conf
 
@@ -258,6 +258,17 @@ class CliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.count('\n'), 1)
         self.assertIn('設定ファイル: NG', r.stdout)
+
+    def test_check_config_rejects_production_names_for_check(self):
+        cases = [('check_db_name = bardb\n', '確認用の DB 名（check_db_name）が本番の DB 名（db_name）と同じです'),
+                 ('check_role = bar\n', '確認用の DB ユーザー（check_role）が本番の DB ユーザーか postgres と同じです'),
+                 ('check_role = postgres\n', '確認用の DB ユーザー（check_role）が本番の DB ユーザーか postgres と同じです')]
+        for extra, reason in cases:
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as d:
+                conf = write_env(Path(d), standby_extra=extra)
+                r = cli('check-config', conf=conf)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, f'設定ファイル: NG（{reason}）\n')
 
     def test_set_pin_rejects_bad_form_without_echo(self):
         # getpass は端末が無いと標準入力から読む

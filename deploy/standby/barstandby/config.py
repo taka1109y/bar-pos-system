@@ -149,7 +149,21 @@ def load_config(path: Path) -> Config:
         except ValueError:
             # 値そのものは文面に入れない
             raise ConfigError(f'設定の値の形が正しくありません: {key}', key=key) from None
-    return Config(**values)
+    cfg = Config(**values)
+    check_safe_names(cfg)
+    return cfg
+
+
+def check_safe_names(cfg) -> None:
+    """毎時の確認は check_db_name を強制的に消して作り直し、check_role の権限を絞る。
+    本番の DB 名・DB ユーザー・postgres と同じ名前だと、営業中の DB を消す・ただ1人の管理者の権限を外すので受け付けない。
+    文には値を入れない。"""
+    if cfg.check_db_name == cfg.db_name:
+        raise ConfigError('確認用の DB 名（check_db_name）が本番の DB 名（db_name）と同じです',
+                          key='standby.check_db_name')
+    if cfg.check_role in (cfg.db_user, 'postgres'):
+        raise ConfigError('確認用の DB ユーザー（check_role）が本番の DB ユーザーか postgres と同じです',
+                          key='standby.check_role')
 
 
 @dataclass(frozen=True)

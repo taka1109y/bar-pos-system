@@ -1,4 +1,5 @@
 """予備機の DB 操作（db.py）と、写しを戻して確かめる処理（restorecheck.py）の単体テスト。"""
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -78,6 +79,19 @@ class DbFunctionsTest(unittest.TestCase):
         self.assertEqual(r.calls[-1], ['docker', 'exec', '-i', 'bar-pos-postgres', 'pg_restore', '-U',
                                        'barstandby_check', '-d', 'bardb_check', '--no-owner',
                                        '--no-privileges', '--exit-on-error'])
+
+    def test_names_with_trailing_garbage_are_rejected(self):
+        # re.match と $ だと末尾の改行が通る（'bardb_check\n'）。名前全体で確かめる
+        r = FakeRunner([(['docker'], OK)])
+        for bad in ('bardb_check\n', 'barstandby_check\n', 'bardb_check\nx', 'bardb_check '):
+            with self.subTest(name=bad):
+                with self.assertRaises(ValueError):
+                    db.recreate_database(r, self.cfg, bad)
+                with self.assertRaises(ValueError):
+                    db.recreate_database(r, self.cfg, 'bardb_check', owner=bad)
+                with self.assertRaises(ValueError):
+                    db.ensure_role(r, self.cfg, bad)
+        self.assertEqual(r.calls, [])
 
     def test_recreate_failure_raises(self):
         r = FakeRunner([(['docker'], Result(1, b'', b'boom'))])
@@ -238,6 +252,21 @@ class RestoreCheckTest(unittest.TestCase):
         self.snap()
         self.counts = {'tables': 1}
         self.assertEqual(self.check().reason, 'counts')
+
+    def test_unsafe_names_touch_no_db(self):
+        # 設定の読み込みを通らない形（dataclasses.replace）でも、本番の DB・管理者には一切触らない
+        name = self.snap()
+        for over in ({'check_db_name': 'bardb'}, {'check_role': 'bar'}, {'check_role': 'postgres'}):
+            with self.subTest(**over):
+                cfg = dataclasses.replace(self.cfg, **over)
+                r = FakeRunner([(['docker'], OK)])
+                o = restorecheck.run_restore_check(cfg, r, self.alerts, T0)
+                self.assertEqual((o.kind, o.name, o.reason), ('failed', name, 'unsafe_names'))
+                self.assertEqual(r.calls, [])
+        # 失敗として扱う（記録して知らせる）
+        self.assertEqual(self.state()['last_result'], 'failed')
+        self.assertTrue(self.alerts.is_active('restore_check_failed'))
+        self.assertEqual(len(self.sent), 1)
 
     def test_check_recreate_failure(self):
         self.snap()

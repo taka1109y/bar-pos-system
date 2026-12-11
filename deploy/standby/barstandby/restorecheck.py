@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 from barstandby import clock, db, messages, snapshots, state
+from barstandby.config import ConfigError, check_safe_names
 
 ALERT_KEY = 'restore_check_failed'
 
@@ -15,6 +16,11 @@ class CheckOutcome:
 
 
 def _check(cfg, runner, snap) -> CheckOutcome:
+    # DB を触る前に。設定の読み込みでも弾くが、そこを通らない呼び方でも本番の DB・管理者には触らない
+    try:
+        check_safe_names(cfg)
+    except ConfigError:
+        return CheckOutcome('failed', snap.name, reason='unsafe_names')
     role = cfg.check_role
     try:
         db.ensure_role(runner, cfg, role)

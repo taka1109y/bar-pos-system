@@ -44,6 +44,33 @@ class FoundationTest(unittest.TestCase):
             load_config(p)
         self.assertEqual(cm.exception.key, 'main.ip')
 
+    def test_check_names_must_not_be_production(self):
+        # 毎時の確認は check_db_name を消して作り直し、check_role の権限を絞る。本番と同じ名前は受け付けない
+        db_same = '確認用の DB 名（check_db_name）が本番の DB 名（db_name）と同じです'
+        role_same = '確認用の DB ユーザー（check_role）が本番の DB ユーザーか postgres と同じです'
+        cases = [
+            ('check_db_name = bardb\n', db_same, 'standby.check_db_name', 'bardb'),
+            ('db_name = shopdb\ncheck_db_name = shopdb\n', db_same, 'standby.check_db_name', 'shopdb'),
+            ('check_role = bar\n', role_same, 'standby.check_role', None),
+            ('db_user = owner1\ncheck_role = owner1\n', role_same, 'standby.check_role', 'owner1'),
+            ('check_role = postgres\n', role_same, 'standby.check_role', None),
+        ]
+        p = self.tmp / 'c.conf'
+        for extra, message, key, value in cases:
+            with self.subTest(extra=extra):
+                p.write_text('[main]\nip = MAIN_IP\nssh_user = <export-user>\n[standby]\nip = STANDBY_IP\n' + extra)
+                with self.assertRaises(ConfigError) as cm:
+                    load_config(p)
+                self.assertEqual(str(cm.exception), message)  # 文に値は入れない
+                self.assertEqual(cm.exception.key, key)
+                if value:
+                    self.assertNotIn(value, str(cm.exception))
+        # 別の名前なら通る
+        p.write_text('[main]\nip = MAIN_IP\nssh_user = <export-user>\n[standby]\nip = STANDBY_IP\n'
+                     'db_name = shopdb\ncheck_db_name = bardb\ndb_user = owner1\ncheck_role = bar\n')
+        c = load_config(p)
+        self.assertEqual((c.check_db_name, c.check_role), ('bardb', 'bar'))
+
     def test_secrets_must_be_private(self):
         p = self._secrets('[discord]\nwebhook_url =\n', 0o640)
         with self.assertRaises(ConfigError):

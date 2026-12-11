@@ -61,7 +61,8 @@ def ensure_role(runner, cfg, role) -> None:
     写しは乗っ取られたメイン機から来うるので、確認用の復元は管理者では行わない。
     パスワードは付けない（コンテナ内のソケット接続でだけ入る）。
     """
-    if not re.match(DB_NAME_RE, role):
+    # re.match と $ だと末尾の改行（'name\n'）が通るので、名前全体で確かめる
+    if not re.fullmatch(DB_NAME_RE, role):
         raise ValueError('ユーザー名に使えない文字があります')
     create = (f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
               f"THEN CREATE ROLE {role} LOGIN; END IF; END $$")
@@ -77,7 +78,7 @@ def recreate_database(runner, cfg, dbname, *, owner=None) -> None:
     owner = owner or cfg.db_user
     # 名前とユーザー名は SQL に埋め込むので、コマンドを呼ぶ前に形を確かめる
     for value in (dbname, owner):
-        if not re.match(DB_NAME_RE, value):
+        if not re.fullmatch(DB_NAME_RE, value):
             raise ValueError('DB 名・ユーザー名に使えない文字があります')
     for sql in (f'DROP DATABASE IF EXISTS {dbname} WITH (FORCE)',
                 f'CREATE DATABASE {dbname} OWNER {owner}'):
