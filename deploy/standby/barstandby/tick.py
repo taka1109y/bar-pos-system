@@ -6,6 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from . import clock, db, failover, images, messages, monitor, notify, probe, retention, snapshots, state
+from .transport import CALL_TIMEOUT_S, timeout_within
 
 logger = logging.getLogger('barstandby.tick')
 
@@ -13,10 +14,11 @@ _DAY = timedelta(hours=24)
 # 予備機が MAIN_IP を持っているかの知らせは、続けてこの回数で出す
 # （起動直後に boot がまだ IP を足していない間・待機へ戻す途中の誤報を避ける）
 _HOLD_AFTER = 3
-# 手順3（メイン機の様子と画像）は始めてからこの秒数を過ぎていたら飛ばし、新しい画像はこの秒数までしか取りに行かない
-# （tick.service の TimeoutStartSec=55 の前に、残りの手順と ping を済ませるため）
+# 手順3（メイン機の様子と画像）は、始めてから _STATUS_LATEST_S 秒を過ぎていたら飛ばす。
+# 手順3の呼び出し（様子・目録・画像）は、始めてから _STEP3_DEADLINE_S 秒の締め切りまでに終わるよう時間切れを残りに絞り、
+# 残りが5秒より少なければ呼ばずに次の回へ回す（tick.service の TimeoutStartSec=55 の前に、残りの手順と ping を済ませるため）
 _STATUS_LATEST_S = 25
-_IMAGES_DEADLINE_S = 40
+_STEP3_DEADLINE_S = 40
 _JOURNAL = ['journalctl', '-k', '-p', 'err', '--since', '-15min', '--no-pager', '-q', '-o', 'cat']
 
 
@@ -65,8 +67,13 @@ def _pull(cfg, st, transport, alerts, now):
     return out.kind
 
 
-def _status_checks(cfg, st, transport, runner, alerts, now):
-    res = transport.call('status')
+def _status_checks(cfg, st, transport, runner, alerts, now, *, deadline=None, monotonic=time.monotonic):
+    # 締め切りまでの残りに時間切れを絞る。残りが5秒より少なければ呼ばずに次の回へ
+    timeout = timeout_within(CALL_TIMEOUT_S, deadline, monotonic)
+    if timeout is None:
+        logger.info('時間が足りないので、メイン機の様子は次の回にします')
+        return 'deferred'
+    res = transport.call('status', timeout=timeout)
     if res.returncode != 0:
         return 'skipped'
     try:
@@ -256,12 +263,15 @@ def run_tick(cfg, secrets, *, runner, http_get, transport_for, alerts, now,
                 # 失敗しても・途中で止められても次の間隔まで待つ（毎分メイン機を叩かない）。メイン機を呼ぶ前に残す
                 st['last_image_sync_at'] = clock.iso(now)
                 save()
+                deadline = started + _STEP3_DEADLINE_S
                 try:
-                    _status_checks(cfg, st, transport, runner, alerts, now)
+                    _status_checks(cfg, st, transport, runner, alerts, now, deadline=deadline, monotonic=monotonic)
                 except Exception as e:  # noqa: BLE001 様子見の失敗で画像の写しを止めない
                     logger.warning('メイン機の様子の確認に失敗しました（%s）', type(e).__name__)
-                out = images.sync_images(cfg, transport, deadline=started + _IMAGES_DEADLINE_S,
-                                         monotonic=monotonic)
+                out = images.sync_images(cfg, transport, deadline=deadline, monotonic=monotonic)
+                if out.postponed:
+                    logger.info('時間が足りないので、画像は次の回にします')
+                    return 'deferred'
                 if out.deferred:
                     logger.info('画像の残り %d 件は次の回に取ります', len(out.deferred))
                 if out.failed:

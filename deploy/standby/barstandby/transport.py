@@ -10,6 +10,23 @@ from barstandby.runner import Result
 _TRAILER = re.compile(
     r'^BARPOS-EXPORT-OK sha256=([0-9a-fA-F]{64}) bytes=(\d+)(?: lsn=([0-9A-Fa-f]+/[0-9A-Fa-f]+))?$')
 
+# 呼び出しの時間切れの既定（秒）。call は短い答え、fetch_to_file はファイルを受け取る
+CALL_TIMEOUT_S = 20
+FETCH_TIMEOUT_S = 50
+# 締め切りまでの残りがこの秒数より少なければ呼ばない（呼んでもすぐ時間切れになる。次の回にする）
+MIN_LEFT_S = 5
+
+
+def timeout_within(default: int, deadline, monotonic) -> int | None:
+    """締め切り（monotonic の値）までに終わる呼び出しの時間切れ（秒）。締め切りが無ければ default のまま。
+    既定より長くはしない。残りが MIN_LEFT_S 秒より少なければ None（呼ばずに次の回へ）。"""
+    if deadline is None:
+        return default
+    left = deadline - monotonic()
+    if left < MIN_LEFT_S:
+        return None
+    return min(default, int(left))  # 切り捨て（締め切りを越えない）
+
 
 @dataclass
 class Fetched:
@@ -70,10 +87,10 @@ class _Base:
     def _env(self):
         return None
 
-    def call(self, command: str, timeout: int = 20) -> Result:
+    def call(self, command: str, timeout: int = CALL_TIMEOUT_S) -> Result:
         return self.runner.run(self.argv(command), timeout=timeout, env=self._env())
 
-    def fetch_to_file(self, command: str, dest: Path, timeout: int = 50) -> Fetched:
+    def fetch_to_file(self, command: str, dest: Path, timeout: int = FETCH_TIMEOUT_S) -> Fetched:
         dest = Path(dest)
         try:
             res = self.runner.run_to_file(self.argv(command), dest, timeout=timeout, env=self._env())

@@ -27,6 +27,36 @@ def entry(name, body, mtime):
     return {'name': name, 'size': len(body), 'mtime': mtime}
 
 
+class Clock:
+    """偽の単調な時計（呼ぶと今の値を返す）。"""
+
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class SlowTransport(FakeTransport):
+    """呼ぶたびに偽の時計を進め（cost: コマンド → 秒。時間切れは守らない）、受け取った時間切れを timeouts に残す。"""
+
+    def __init__(self, clock, cost, **kw):
+        super().__init__(**kw)
+        self.clock = clock
+        self.cost = dict(cost)
+        self.timeouts = []
+
+    def call(self, command, timeout=20):
+        self.timeouts.append((command, timeout))
+        self.clock.t += self.cost.get(command, 0)
+        return super().call(command, timeout)
+
+    def fetch_to_file(self, command, dest, timeout=50):
+        self.timeouts.append((command, timeout))
+        self.clock.t += self.cost.get(command, 0)
+        return super().fetch_to_file(command, dest, timeout)
+
+
 class ImagesTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -191,9 +221,10 @@ class ImagesTest(unittest.TestCase):
         # 締め切りを過ぎたら新しい画像は取りに行かない（残りは次の回）。手元で最新のものは数えない
         self.put('old.jpg', b'O', 5)
         files = {'a.jpg': b'A', 'b.jpg': b'B', 'c.jpg': b'C'}
-        t = FakeTransport(manifest=[entry('old.jpg', b'O', 5)] + [entry(n, files[n], 1) for n in files], files=files)
-        times = iter([100.0, 140.5, 141.0])
-        out = images.sync_images(self.cfg, t, deadline=140.0, monotonic=lambda: next(times))
+        clock = Clock(100.0)
+        t = SlowTransport(clock, {'image a.jpg': 41},
+                          manifest=[entry('old.jpg', b'O', 5)] + [entry(n, files[n], 1) for n in files], files=files)
+        out = images.sync_images(self.cfg, t, deadline=140.0, monotonic=clock)
         self.assertEqual(out.fetched, ['a.jpg'])
         self.assertEqual(out.deferred, ['b.jpg', 'c.jpg'])
         self.assertEqual(out.failed, [])
@@ -202,10 +233,43 @@ class ImagesTest(unittest.TestCase):
         self.assertEqual(list(self.cfg.incoming_dir.glob('*.part')), [])
 
     def test_no_deadline_fetches_all(self):
+        # 締め切りが無ければ、時間切れは今までの既定（目録 20 秒・画像 50 秒）のまま
         files = {'a.jpg': b'A', 'b.jpg': b'B'}
-        t = FakeTransport(manifest=[entry(n, files[n], 1) for n in files], files=files)
+        t = SlowTransport(Clock(0.0), {}, manifest=[entry(n, files[n], 1) for n in files], files=files)
         out = images.sync_images(self.cfg, t)
-        self.assertEqual((out.fetched, out.deferred), (['a.jpg', 'b.jpg'], []))
+        self.assertEqual((out.fetched, out.deferred, out.postponed), (['a.jpg', 'b.jpg'], [], False))
+        self.assertEqual(t.timeouts, [('images-manifest', 20), ('image a.jpg', 50), ('image b.jpg', 50)])
+
+    def test_deadline_narrows_timeouts(self):
+        # 締め切りが近いと、呼び出しの時間切れを残りに絞る（既定より長くはしない）。残りが5秒より少なければ呼ばない
+        files = {'a.jpg': b'A', 'b.jpg': b'B', 'c.jpg': b'C'}
+        clock = Clock(100.0)
+        t = SlowTransport(clock, {'images-manifest': 20, 'image a.jpg': 13, 'image b.jpg': 2.5},
+                          manifest=[entry(n, files[n], 1) for n in files], files=files)
+        out = images.sync_images(self.cfg, t, deadline=140.0, monotonic=clock)
+        # 目録: 残り40秒 → 既定の20。a: 残り20秒 → 20。b: 残り7秒 → 7。c: 残り4.5秒 → 呼ばずに次の回
+        self.assertEqual(t.timeouts, [('images-manifest', 20), ('image a.jpg', 20), ('image b.jpg', 7)])
+        self.assertEqual((out.fetched, out.deferred, out.failed), (['a.jpg', 'b.jpg'], ['c.jpg'], []))
+        self.assertFalse((self.cfg.uploads_dir / 'c.jpg').exists())
+
+    def test_exactly_five_seconds_left_still_calls(self):
+        files = {'a.jpg': b'A'}
+        clock = Clock(135.0)
+        t = SlowTransport(clock, {}, manifest=[entry('a.jpg', b'A', 1)], files=files)
+        out = images.sync_images(self.cfg, t, deadline=140.0, monotonic=clock)
+        self.assertEqual(t.timeouts, [('images-manifest', 5), ('image a.jpg', 5)])
+        self.assertEqual(out.fetched, ['a.jpg'])
+
+    def test_little_time_left_skips_manifest(self):
+        # 残りが5秒より少なければ、目録も取りに行かない（次の回）。手元のものは触らない
+        self.put('a.jpg', b'OLD', 1)
+        clock = Clock(135.5)
+        t = SlowTransport(clock, {}, manifest=[entry('a.jpg', b'A', 2)], files={'a.jpg': b'A'})
+        out = images.sync_images(self.cfg, t, deadline=140.0, monotonic=clock)
+        self.assertTrue(out.postponed)
+        self.assertEqual((out.fetched, out.failed, out.rejected, out.deferred), ([], [], [], []))
+        self.assertEqual(t.calls, [])
+        self.assertEqual((self.cfg.uploads_dir / 'a.jpg').read_bytes(), b'OLD')
 
     def test_utime_overflow_is_a_failure_not_a_crash(self):
         # 32ビット time_t の機械などで、上限の内側でも OverflowError になりうる

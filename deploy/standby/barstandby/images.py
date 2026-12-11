@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field
 
 from barstandby.names import safe_name
+from barstandby.transport import CALL_TIMEOUT_S, FETCH_TIMEOUT_S, timeout_within
 
 
 _LIMIT = 2 ** 40
@@ -16,7 +17,8 @@ class ImagesOutcome:
     fetched: list[str]
     failed: list[str]
     rejected: list[str]
-    deferred: list[str] = field(default_factory=list)  # 締め切りを過ぎて取りに行かなかったもの（次の回に取る）
+    deferred: list[str] = field(default_factory=list)  # 締め切りが近くて取りに行かなかったもの（次の回に取る）
+    postponed: bool = False  # 締め切りが近くて目録も取りに行かなかった（次の回に取る）
 
 
 def _is_count(v) -> bool:
@@ -52,8 +54,13 @@ def _up_to_date(path, size: int, mtime: int) -> bool:
 
 
 def sync_images(cfg, transport, *, deadline=None, monotonic=time.monotonic) -> ImagesOutcome:
-    """deadline（monotonic の値）を過ぎたら新しい画像は取りに行かない（毎分の処理の時間切れの前に止めるため）。"""
-    res = transport.call('images-manifest')
+    """deadline（monotonic の値）があれば、目録と各画像の呼び出しの時間切れを締め切りまでの残りに絞り、
+    残りが5秒より少なければ取りに行かずに次の回へ回す（毎分の処理の時間切れの前に終えるため）。
+    締め切りが無ければ、時間切れは transport の既定のまま。"""
+    timeout = timeout_within(CALL_TIMEOUT_S, deadline, monotonic)
+    if timeout is None:
+        return ImagesOutcome([], [], [], postponed=True)
+    res = transport.call('images-manifest', timeout=timeout)
     entries = _parse_manifest(res.stdout) if res.returncode == 0 else None
     if entries is None:
         return ImagesOutcome([], ['images-manifest'], [])
@@ -77,12 +84,13 @@ def sync_images(cfg, transport, *, deadline=None, monotonic=time.monotonic) -> I
         final = cfg.uploads_dir / name
         if _up_to_date(final, e['size'], e['mtime']):
             continue
-        if deadline is not None and monotonic() > deadline:
+        timeout = timeout_within(FETCH_TIMEOUT_S, deadline, monotonic)
+        if timeout is None:
             out.deferred.append(name)
             continue
         part = cfg.incoming_dir / f'{name}.part'
         try:
-            fetched = transport.fetch_to_file(f'image {name}', part)
+            fetched = transport.fetch_to_file(f'image {name}', part, timeout=timeout)
             if not fetched.ok:
                 part.unlink(missing_ok=True)
                 out.failed.append(name)

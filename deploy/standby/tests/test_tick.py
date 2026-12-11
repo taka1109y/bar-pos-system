@@ -16,19 +16,25 @@ SHA = 'c3' * 20
 
 
 class StatusTransport(FakeTransport):
-    """FakeTransport に 'status' を足したもの（helpers は変えない）。"""
+    """FakeTransport に 'status' を足したもの（helpers は変えない）。受け取った時間切れは timeouts に残す。"""
 
     def __init__(self, status=None, status_exit=0, **kw):
         super().__init__(**kw)
         self.status = status
         self.status_exit = status_exit
+        self.timeouts = []
 
     def call(self, command, timeout=20):
+        self.timeouts.append((command, timeout))
         if command == 'status':
             self.calls.append(command)
             body = b'' if self.status is None else json.dumps(self.status).encode()
             return Result(self.status_exit, body, b'')
         return super().call(command, timeout)
+
+    def fetch_to_file(self, command, dest, timeout=50):
+        self.timeouts.append((command, timeout))
+        return super().fetch_to_file(command, dest, timeout)
 
 
 class TickBase(unittest.TestCase):
@@ -261,10 +267,41 @@ class TimeBudgetTest(TickBase):
         res = self.tk(T0)
         self.assertEqual(res['images'], 'deferred')
         self.assertEqual([c for c in self.transport.calls if c.startswith('image ')], ['image a.jpg', 'image b.jpg'])
+        # 時間切れは締め切り（始めてから40秒）までの残りに絞る: a は残り40秒、b は残り15秒
+        self.assertEqual([x for x in self.transport.timeouts if x[0].startswith('image ')],
+                         [('image a.jpg', 40), ('image b.jpg', 15)])
         self.assertFalse((self.cfg.uploads_dir / 'c.jpg').exists())
         # 残りは次の回（画像の間隔のあと）に取る
         self.tk(T0 + timedelta(minutes=10))
         self.assertEqual((self.cfg.uploads_dir / 'c.jpg').read_bytes(), b'c')
+
+    def test_status_and_manifest_timeouts_shrink_to_time_left(self):
+        self.advance_on('lsn', 22)     # 手順3は22秒目に始まる（25秒以内なので飛ばさない）
+        self.advance_on('status', 14)  # 様子に14秒かかると、目録の前の残りは4秒
+        res = self.tk(T0)
+        self.assertIn(('status', 18), self.transport.timeouts)  # 締め切りまで残り18秒（既定の20より短い）
+        self.assertNotIn('images-manifest', self.transport.calls)  # 残りが5秒より少ないので呼ばない
+        self.assertEqual(res['images'], 'deferred')
+        self.assertEqual(self.state()['last_image_sync_at'], '2026-12-11T21:00:00+09:00')  # 次の画像の回に
+        self.assertEqual((res['prune'], res['health']), ('ok', 'ok'))
+
+    def test_status_uses_default_timeout_with_time_to_spare(self):
+        self.tk(T0)
+        self.assertIn(('status', 20), self.transport.timeouts)
+        self.assertIn(('images-manifest', 20), self.transport.timeouts)
+
+    def test_status_not_called_with_little_time_left(self):
+        import barstandby.tick as t
+        st = {}
+        out = t._status_checks(self.cfg, st, self.transport, self.runner, self.alerts, T0,
+                               deadline=1040.0, monotonic=lambda: 1035.5)
+        self.assertEqual(out, 'deferred')
+        self.assertEqual(self.transport.calls, [])
+        self.assertNotIn('main_status', st)
+        out = t._status_checks(self.cfg, st, self.transport, self.runner, self.alerts, T0,
+                               deadline=1040.0, monotonic=lambda: 1033.0)
+        self.assertEqual(out, 'ok')
+        self.assertEqual(self.transport.timeouts, [('status', 7)])
 
     def test_image_round_is_saved_before_calling_main(self):
         # 様子見の最中に止められても、画像の回の印は残る（毎分メイン機を叩き直して止められ続けない）
