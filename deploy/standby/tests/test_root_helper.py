@@ -128,13 +128,38 @@ class RequestTest(Base):
         self.assertEqual(out['reason'], 'in_progress')
         self.assertEqual(r.calls, [])
 
-    def test_bad_pin_counts_even_if_main_up(self):
+    def test_main_up_neither_checks_nor_counts_pin(self):
+        # メイン機が動いているあいだは照合も数えもしない（番号の正否が分からない・締め出しを続けられない）
         self.set_pin()
-        out, r = self.req('0000', http=True)
+        for attempt in ('0000', '1234', '0000', '0000', '0000', '0000', '0000'):
+            with self.subTest(attempt=attempt):
+                out, r = self.req(attempt, http=True)
+                self.assertEqual(out, {'accepted': False, 'reason': 'main_up'})
+                self.assertEqual(r.calls, [])
+        self.assertFalse((self.cfg.state_dir / 'pin_failures.json').exists())
+
+    def test_main_present_or_unknown_neither_checks_nor_counts_pin(self):
+        self.set_pin()
+        for arp, reason in ((1, 'main_present'), (2, 'main_unknown')):
+            for attempt in ('0000', '1234'):
+                with self.subTest(arp=arp, attempt=attempt):
+                    out, r = self.req(attempt, runner=runner_for(arp=arp))
+                    self.assertEqual(out, {'accepted': False, 'reason': reason})
+                    self.assertFalse([c for c in r.calls if c[0] == 'systemctl'])
+        self.assertFalse((self.cfg.state_dir / 'pin_failures.json').exists())
+
+    def test_bad_pin_counts_when_main_down(self):
+        # メイン機が止まっている（HTTP も ARP も無い）ときは今までどおり数え、5回で締め出す
+        self.set_pin()
+        out, r = self.req('0000')
         self.assertEqual(out, {'accepted': False, 'reason': 'bad_pin'})
-        rec = state.read_json(self.cfg.state_dir / 'pin_failures.json', {})
-        self.assertEqual(rec['failures'], 1)
-        self.assertEqual(r.calls, [])
+        self.assertEqual(state.read_json(self.cfg.state_dir / 'pin_failures.json', {})['failures'], 1)
+        self.assertFalse([c for c in r.calls if c[0] == 'systemctl'])
+        for _ in range(4):
+            self.req('0000')
+        out, r = self.req('1234')
+        self.assertEqual(out, {'accepted': False, 'reason': 'locked'})
+        self.assertFalse([c for c in r.calls if c[0] == 'systemctl'])
 
     def test_locked_and_not_set(self):
         out, _ = self.req()

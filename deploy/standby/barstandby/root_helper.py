@@ -2,6 +2,8 @@
 
 同じ IP が2台にあると店が止まるので、メイン機が動いている・いるかもしれないときは、
 暗証番号が合っていても切り替えを始めない。暗証番号はログにも例外にも出さない。
+メイン機が動いている・いるかもしれないあいだは、暗証番号の照合も失敗の数えもしない
+（番号の正否を確かめられないように・わざと間違えて締め出しを続けられないように）。
 """
 import logging
 
@@ -82,12 +84,7 @@ def _decide(cfg, *, runner, http_get, attempt, now) -> dict:
             return _refuse('already_active')
         if failover.lock_held(cfg):
             return _refuse('in_progress')
-        # 先に照合するので、メイン機が動いていても間違いは数える
-        verdict = pin.check_pin(cfg.pin_file, _pin_lock_path(cfg), attempt, now,
-                                max_failures=cfg.pin_max_failures,
-                                lock_minutes=cfg.pin_lock_minutes)
-        if verdict != 'ok':
-            return _refuse({'bad': 'bad_pin', 'locked': 'locked', 'not_set': 'not_set'}.get(verdict, 'error'))
+        # メイン機が動いている・いるかもしれないあいだは、照合も数えもしない（正否が分からず、締め出しも続けられない）
         if http_get(cfg.main_health_url):
             return _refuse('main_up')
         arp = probe_mod.arp_present(runner, cfg, cfg.main_ip)
@@ -95,6 +92,11 @@ def _decide(cfg, *, runner, http_get, attempt, now) -> dict:
             return _refuse('main_present')
         if arp is None:
             return _refuse('main_unknown')
+        verdict = pin.check_pin(cfg.pin_file, _pin_lock_path(cfg), attempt, now,
+                                max_failures=cfg.pin_max_failures,
+                                lock_minutes=cfg.pin_lock_minutes)
+        if verdict != 'ok':
+            return _refuse({'bad': 'bad_pin', 'locked': 'locked', 'not_set': 'not_set'}.get(verdict, 'error'))
         if snapshots.latest(cfg) is None:
             return _refuse('no_snapshot')
         res = runner.run(['systemctl', 'start', '--no-block', _UNIT], timeout=30)
