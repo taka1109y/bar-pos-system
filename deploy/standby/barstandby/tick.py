@@ -1,6 +1,7 @@
 """毎分の処理。手順ごとに独立させ、どれが失敗しても次へ進み、最後の ping は必ず送る。"""
 import json
 import logging
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -12,6 +13,10 @@ _DAY = timedelta(hours=24)
 # 予備機が MAIN_IP を持っているかの知らせは、続けてこの回数で出す
 # （起動直後に boot がまだ IP を足していない間・待機へ戻す途中の誤報を避ける）
 _HOLD_AFTER = 3
+# 手順3（メイン機の様子と画像）は始めてからこの秒数を過ぎていたら飛ばし、新しい画像はこの秒数までしか取りに行かない
+# （tick.service の TimeoutStartSec=55 の前に、残りの手順と ping を済ませるため）
+_STATUS_LATEST_S = 25
+_IMAGES_DEADLINE_S = 40
 _JOURNAL = ['journalctl', '-k', '-p', 'err', '--since', '-15min', '--no-pager', '-q', '-o', 'cat']
 
 
@@ -200,7 +205,10 @@ def _standby_health(cfg, st, runner, alerts, now, read_text, active, results):
 
 
 def run_tick(cfg, secrets, *, runner, http_get, transport_for, alerts, now,
-             read_text=lambda p: Path(p).read_text()) -> dict:
+             read_text=lambda p: Path(p).read_text(), monotonic=time.monotonic) -> dict:
+    # tick.service の TimeoutStartSec=55 で止められても、終わった手順の結果（メイン機の失敗の数など）は
+    # 次の回へ渡るよう、手順ごとに状態を書く。後の手順は始めてからの時間で飛ばす・打ち切る
+    started = monotonic()
     active = is_active(cfg)
     st_path = cfg.state_dir / 'tick.json'
     st = state.read_json(st_path, {})
@@ -209,10 +217,23 @@ def run_tick(cfg, secrets, *, runner, http_get, transport_for, alerts, now,
     results = {'main': 'skipped', 'pull': 'skipped', 'images': 'skipped', 'prune': 'skipped',
                'health': 'skipped', 'active': 'skipped', 'ping': 'skipped'}
     transport = None
+    written = [json.dumps(st, ensure_ascii=False, sort_keys=True)]
+
+    def save():
+        # 中身が前と同じなら書かない（SD カードへの書き込みを増やさない）。書けなければ型名だけ出して続ける
+        try:
+            text = json.dumps(st, ensure_ascii=False, sort_keys=True)
+            if text == written[0]:
+                return
+            state.write_json(st_path, st)
+            written[0] = text
+        except Exception as e:  # noqa: BLE001
+            logger.warning('毎分の状態を書けません（%s）', type(e).__name__)
 
     # 1. メイン機の見張り（待機中だけ。本番中はメイン機を見ず、知らせの状態もそのまま）
     if not active:
         _guard('main', results, lambda: _main_watch(cfg, st, http_get, alerts, now))
+    save()
 
     # 2. 写し取り（待機中はメイン機から・本番中は自分の DB から）
     def pull():
@@ -220,28 +241,42 @@ def run_tick(cfg, secrets, *, runner, http_get, transport_for, alerts, now,
         transport = transport_for(active)
         return _pull(cfg, st, transport, alerts, now)
     _guard('pull', results, pull)
+    save()
 
-    # 3. メイン機の様子と画像（待機中だけ・間隔ごと）
-    if not active and _images_due(cfg, st, now):
-        def status_and_images():
-            nonlocal transport
-            if transport is None:
-                transport = transport_for(active)
-            # 失敗しても次の間隔まで待つ（毎分メイン機を叩かない）
-            st['last_image_sync_at'] = clock.iso(now)
-            try:
-                _status_checks(cfg, st, transport, runner, alerts, now)
-            except Exception as e:  # noqa: BLE001 様子見の失敗で画像の写しを止めない
-                logger.warning('メイン機の様子の確認に失敗しました（%s）', type(e).__name__)
-            out = images.sync_images(cfg, transport)
-            return 'ok' if not out.failed else 'failed'
-        _guard('images', results, status_and_images)
+    # 3. メイン機の様子と画像（待機中だけ・間隔ごと）。この回メイン機が止まっていると判定したら飛ばす
+    #    （つながるが遅い壊れ方で毎回時間切れにならないように）。始めてから25秒を過ぎていても飛ばす
+    if not active and results['main'] != 'down' and _images_due(cfg, st, now):
+        if monotonic() - started > _STATUS_LATEST_S:
+            logger.info('時間が足りないので、メイン機の様子と画像は次の回にします')
+        else:
+            def status_and_images():
+                nonlocal transport
+                if transport is None:
+                    transport = transport_for(active)
+                # 失敗しても・途中で止められても次の間隔まで待つ（毎分メイン機を叩かない）。メイン機を呼ぶ前に残す
+                st['last_image_sync_at'] = clock.iso(now)
+                save()
+                try:
+                    _status_checks(cfg, st, transport, runner, alerts, now)
+                except Exception as e:  # noqa: BLE001 様子見の失敗で画像の写しを止めない
+                    logger.warning('メイン機の様子の確認に失敗しました（%s）', type(e).__name__)
+                out = images.sync_images(cfg, transport, deadline=started + _IMAGES_DEADLINE_S,
+                                         monotonic=monotonic)
+                if out.deferred:
+                    logger.info('画像の残り %d 件は次の回に取ります', len(out.deferred))
+                if out.failed:
+                    return 'failed'
+                return 'deferred' if out.deferred else 'ok'
+            _guard('images', results, status_and_images)
+            save()
 
     # 4. 古い写しを消す
     _guard('prune', results, lambda: (retention.prune(cfg, now), 'ok')[1])
+    save()
 
     # 5. 予備機自身の見張り
     _standby_health(cfg, st, runner, alerts, now, read_text, active, results)
+    save()
 
     # 6. 本番中の念押し
     if active:

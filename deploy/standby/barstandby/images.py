@@ -2,7 +2,8 @@
 import json
 import os
 import stat
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 from barstandby.names import safe_name
 
@@ -15,6 +16,7 @@ class ImagesOutcome:
     fetched: list[str]
     failed: list[str]
     rejected: list[str]
+    deferred: list[str] = field(default_factory=list)  # 締め切りを過ぎて取りに行かなかったもの（次の回に取る）
 
 
 def _is_count(v) -> bool:
@@ -49,7 +51,8 @@ def _up_to_date(path, size: int, mtime: int) -> bool:
     return stat.S_ISREG(st.st_mode) and st.st_size == size and int(st.st_mtime) == mtime
 
 
-def sync_images(cfg, transport) -> ImagesOutcome:
+def sync_images(cfg, transport, *, deadline=None, monotonic=time.monotonic) -> ImagesOutcome:
+    """deadline（monotonic の値）を過ぎたら新しい画像は取りに行かない（毎分の処理の時間切れの前に止めるため）。"""
     res = transport.call('images-manifest')
     entries = _parse_manifest(res.stdout) if res.returncode == 0 else None
     if entries is None:
@@ -73,6 +76,9 @@ def sync_images(cfg, transport) -> ImagesOutcome:
             continue
         final = cfg.uploads_dir / name
         if _up_to_date(final, e['size'], e['mtime']):
+            continue
+        if deadline is not None and monotonic() > deadline:
+            out.deferred.append(name)
             continue
         part = cfg.incoming_dir / f'{name}.part'
         try:

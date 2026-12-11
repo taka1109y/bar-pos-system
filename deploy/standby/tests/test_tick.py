@@ -179,6 +179,108 @@ class IsolationTest(TickBase):
         self.assertTrue((self.cfg.state_dir / 'tick.json').exists())
 
 
+class Abort(BaseException):
+    """systemd の時間切れで止められた代わり（_guard の except Exception では受けない）。"""
+
+
+class TimeBudgetTest(TickBase):
+    """TimeoutStartSec=55 で止められても、終わった手順の結果を残す（最後の確認の E）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.mono = 1000.0
+
+    def clock(self):
+        return self.mono
+
+    def tk(self, now, **kw):
+        kw.setdefault('monotonic', self.clock)
+        return super().tk(now, **kw)
+
+    def advance_on(self, command, seconds):
+        """transport の command（'lsn'・'status' など。'image ' は画像の取り込み）で時計を進める。"""
+        call, fetch = self.transport.call, self.transport.fetch_to_file
+
+        def timed_call(c, timeout=20):
+            if c == command:
+                self.mono += seconds
+            return call(c, timeout)
+
+        def timed_fetch(c, dest, timeout=50):
+            if c.startswith(command):
+                self.mono += seconds
+            return fetch(c, dest, timeout)
+        self.transport.call, self.transport.fetch_to_file = timed_call, timed_fetch
+
+    def test_step1_state_kept_even_if_later_step_aborts(self):
+        import barstandby.tick as t
+        self.http_result = False
+        self.tk(T0)
+        orig = t.snapshots.pull_db
+        t.snapshots.pull_db = lambda *a, **k: (_ for _ in ()).throw(Abort())
+        self.addCleanup(setattr, t.snapshots, 'pull_db', orig)
+        with self.assertRaises(Abort):
+            self.tk(T0 + timedelta(minutes=1))
+        self.assertEqual(self.state()['main_failures'], 2)
+        t.snapshots.pull_db = orig
+        self.tk(T0 + timedelta(minutes=2))
+        self.assertEqual(len([s for s in self.sent if 'メイン機のレジが止まっています' in s]), 1)
+
+    def test_main_down_skips_status_and_images(self):
+        self.http_result = False
+        res = self.tk(T0)
+        self.assertEqual(res['images'], 'skipped')
+        self.assertNotIn('status', self.transport.calls)
+        self.assertNotIn('images-manifest', self.transport.calls)
+        self.assertNotIn('last_image_sync_at', self.state())
+        self.http_result = True  # 戻ったら次の回にやる
+        self.tk(T0 + timedelta(minutes=1))
+        self.assertIn('status', self.transport.calls)
+        self.assertIn('images-manifest', self.transport.calls)
+
+    def test_step3_skipped_after_25_seconds(self):
+        self.advance_on('lsn', 26)
+        res = self.tk(T0)
+        self.assertEqual(res['images'], 'skipped')
+        self.assertNotIn('status', self.transport.calls)
+        self.assertNotIn('images-manifest', self.transport.calls)
+        self.assertNotIn('last_image_sync_at', self.state())
+        self.assertEqual((res['prune'], res['health']), ('ok', 'ok'))  # 後ろの手順は続く
+
+    def test_step3_runs_within_25_seconds(self):
+        self.advance_on('lsn', 25)
+        res = self.tk(T0)
+        self.assertEqual(res['images'], 'ok')
+        self.assertIn('status', self.transport.calls)
+
+    def test_images_stop_fetching_after_deadline(self):
+        files = {f'{n}.jpg': n.encode() for n in 'abc'}
+        self.transport.manifest = [{'name': k, 'size': len(v), 'mtime': 1} for k, v in files.items()]
+        self.transport.files = files
+        self.advance_on('image ', 25)  # 1枚に25秒かかる
+        res = self.tk(T0)
+        self.assertEqual(res['images'], 'deferred')
+        self.assertEqual([c for c in self.transport.calls if c.startswith('image ')], ['image a.jpg', 'image b.jpg'])
+        self.assertFalse((self.cfg.uploads_dir / 'c.jpg').exists())
+        # 残りは次の回（画像の間隔のあと）に取る
+        self.tk(T0 + timedelta(minutes=10))
+        self.assertEqual((self.cfg.uploads_dir / 'c.jpg').read_bytes(), b'c')
+
+    def test_image_round_is_saved_before_calling_main(self):
+        # 様子見の最中に止められても、画像の回の印は残る（毎分メイン機を叩き直して止められ続けない）
+        call = self.transport.call
+
+        def abort_on_status(c, timeout=20):
+            if c == 'status':
+                raise Abort()
+            return call(c, timeout)
+        self.transport.call = abort_on_status
+        with self.assertRaises(Abort):
+            self.tk(T0)
+        self.assertEqual(self.state()['last_image_sync_at'], '2026-12-11T21:00:00+09:00')
+        self.assertIn('last_pull_ok_at', self.state())
+
+
 class BrokenStateTest(TickBase):
     def test_broken_bytes_tick_json_does_not_stop_tick(self):
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)

@@ -187,6 +187,26 @@ class ImagesTest(unittest.TestCase):
         out = images.sync_images(self.cfg, t)
         self.assertEqual(out.fetched, ['a.jpg'])
 
+    def test_deadline_stops_new_fetches(self):
+        # 締め切りを過ぎたら新しい画像は取りに行かない（残りは次の回）。手元で最新のものは数えない
+        self.put('old.jpg', b'O', 5)
+        files = {'a.jpg': b'A', 'b.jpg': b'B', 'c.jpg': b'C'}
+        t = FakeTransport(manifest=[entry('old.jpg', b'O', 5)] + [entry(n, files[n], 1) for n in files], files=files)
+        times = iter([100.0, 140.5, 141.0])
+        out = images.sync_images(self.cfg, t, deadline=140.0, monotonic=lambda: next(times))
+        self.assertEqual(out.fetched, ['a.jpg'])
+        self.assertEqual(out.deferred, ['b.jpg', 'c.jpg'])
+        self.assertEqual(out.failed, [])
+        self.assertEqual([c for c in t.calls if c.startswith('image ')], ['image a.jpg'])
+        self.assertFalse((self.cfg.uploads_dir / 'b.jpg').exists())
+        self.assertEqual(list(self.cfg.incoming_dir.glob('*.part')), [])
+
+    def test_no_deadline_fetches_all(self):
+        files = {'a.jpg': b'A', 'b.jpg': b'B'}
+        t = FakeTransport(manifest=[entry(n, files[n], 1) for n in files], files=files)
+        out = images.sync_images(self.cfg, t)
+        self.assertEqual((out.fetched, out.deferred), (['a.jpg', 'b.jpg'], []))
+
     def test_utime_overflow_is_a_failure_not_a_crash(self):
         # 32ビット time_t の機械などで、上限の内側でも OverflowError になりうる
         files = {'a.jpg': b'A', 'b.jpg': b'B'}
