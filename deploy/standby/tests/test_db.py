@@ -5,11 +5,13 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
+import barstandby.__main__ as cli_main
 from barstandby import db, restorecheck, snapshots
 from barstandby.alerts import AlertBook
 from barstandby.runner import Result
-from barstandby.state import read_json
+from barstandby.state import read_json, write_json
 from tests.helpers import FakeRunner, at, make_config
 
 T0 = at(2026, 12, 10, 21, 30)
@@ -252,6 +254,37 @@ class RestoreCheckTest(unittest.TestCase):
         self.snap()
         self.counts = {'tables': 1}
         self.assertEqual(self.check().reason, 'counts')
+
+    def test_active_skips_without_touching_db(self):
+        # 本番中は、営業中の postgres の上で戻さない（ランナーを呼ばない・知らせも記録も変えない）
+        self.snap()
+        self.restore_rc = 1
+        self.check()  # 前の回の失敗が残っている
+        before, sent_before = self.state(), list(self.sent)
+        write_json(self.cfg.active_file, {'since': '2026-12-10T21:00:00+09:00'})
+        r = FakeRunner([])  # 何か呼べば AssertionError
+        o = restorecheck.run_restore_check(self.cfg, r, self.alerts, T0 + timedelta(hours=1))
+        self.assertEqual((o.kind, o.reason), ('skipped', 'active'))
+        self.assertEqual(r.calls, [])
+        self.assertEqual(self.state(), before)
+        self.assertTrue(self.alerts.is_active('restore_check_failed'))
+        self.assertEqual(self.sent, sent_before)
+        # 待機へ戻ったら、また確かめる
+        self.cfg.active_file.unlink()
+        self.restore_rc = 0
+        self.assertEqual(self.check(T0 + timedelta(hours=2)).kind, 'ok')
+
+    def test_restore_check_command_exits_zero_when_active(self):
+        # 本物の docker を呼ばないよう、Runner と通知先を差し替えてコマンドの関数を呼ぶ
+        self.snap()
+        write_json(self.cfg.active_file, {'since': '2026-12-10T21:00:00+09:00'})
+        r = FakeRunner([])
+        with mock.patch.object(cli_main, 'Runner', return_value=r), \
+                mock.patch.object(cli_main, '_notifier', return_value=(None, self.alerts)):
+            rc = cli_main.cmd_restore_check(self.cfg, None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(r.calls, [])
+        self.assertEqual(self.sent, [])
 
     def test_unsafe_names_touch_no_db(self):
         # 設定の読み込みを通らない形（dataclasses.replace）でも、本番の DB・管理者には一切触らない

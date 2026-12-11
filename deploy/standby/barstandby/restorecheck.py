@@ -46,6 +46,10 @@ def _check(cfg, runner, snap) -> CheckOutcome:
 
 
 def run_restore_check(cfg, runner, alerts, now) -> CheckOutcome:
+    # 本番中（予備機で営業中）は、営業中の postgres の上で戻さない。確認そのものが WAL を進めて毎時の写しと戻し直しが続き、
+    # 空きが少ないと営業中の DB の書き込み先が足りなくなりうるため。何も呼ばず、知らせも記録も変えない（店の外へのバックアップは続く）
+    if cfg.active_file.exists():
+        return CheckOutcome('skipped', reason='active')
     snap = snapshots.latest(cfg)
     if snap is None:
         return CheckOutcome('skipped', reason='no-snapshot')
