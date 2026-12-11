@@ -15,7 +15,7 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
-from barstandby import (alerts as alerts_mod, clock, failover, notify, offsite, pin, probe,
+from barstandby import (alerts as alerts_mod, clock, failover, messages, notify, offsite, pin, probe,
                         restorecheck, root_helper, tick)
 from barstandby.config import ConfigError, check_private, load_config, load_secrets
 from barstandby.runner import Runner
@@ -159,15 +159,27 @@ def cmd_failover_run(cfg, args) -> int:
     return 1 if result.get('state') == 'failed' else 0
 
 
-def cmd_boot(cfg, args) -> int:
-    _, book = _notifier(cfg)
+def boot_and_notify(cfg, *, runner, alerts, now, **boot_kw) -> int:
+    """起動時の復帰。例外で止まったら型名だけログに出し、メンション付きで1回知らせて 1 を返す。
+    'standby'・'restored'・'conflict'・'unknown' は 0（conflict の知らせは run_boot が出す。unknown は毎分の見張りが出す）。
+    boot_kw は run_boot へそのまま渡す（テストで待ちと読み取りを差し替える）。"""
     try:
-        result = failover.run_boot(cfg, runner=Runner(), alerts=book, now=clock.now())
-    except Exception as e:  # noqa: BLE001
+        result = failover.run_boot(cfg, runner=runner, alerts=alerts, now=now, **boot_kw)
+    except Exception as e:  # noqa: BLE001 例外の文面は出さない（型名だけ）
         log.error('起動時の復帰に失敗しました（%s）', type(e).__name__)
+        try:
+            # 一時停止中でも送る（IP は名乗れたのにレジが上がらないと、毎分の見張りでは気付けない）
+            alerts.send_now(messages.boot_failed(), mention=True)
+        except Exception as e2:  # noqa: BLE001
+            log.warning('復帰の失敗の通知を送れませんでした（%s）', type(e2).__name__)
         return 1
     log.info('起動時の復帰: %s', result)
     return 0
+
+
+def cmd_boot(cfg, args) -> int:
+    _, book = _notifier(cfg)
+    return boot_and_notify(cfg, runner=Runner(), alerts=book, now=clock.now())
 
 
 def cmd_demote(cfg, args) -> int:

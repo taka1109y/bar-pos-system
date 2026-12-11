@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from datetime import timedelta
+from pathlib import Path
 
 from barstandby import clock, db, messages, probe, snapshots, state
 
@@ -29,6 +30,13 @@ _HEALTH_TIMEOUT_S = 120
 _MAX_SNAPSHOT_TRIES = 3
 _STOP_PULL_INDEX = 1
 _TAKEOVER_INDEX = 3
+# 起動時の復帰（run_boot）の待ち。boot.service の TimeoutStartSec=420 に収まるようにする
+# （リンク 30 秒＋ARP 約45 秒（6回×3秒＋間5秒×5）＋ip 20 秒＋知らせの arping 約6 秒＋compose up 300 秒）
+_CARRIER_WAIT_S = 30
+_CARRIER_EVERY_S = 2
+_BOOT_ARP_TRIES = 6
+_BOOT_ARP_EVERY_S = 5
+_BOOT_ABSENT_IN_A_ROW = 2
 
 logger = logging.getLogger('barstandby.failover')
 
@@ -39,7 +47,7 @@ class Terminated(BaseException):
 
 
 class _StepFailed(Exception):
-    """手順の失敗。理由は短い名前（'ip show exit:1' など）だけ。argv・出力・IP は入れない。"""
+    """手順の失敗。理由は短い名前（'ip add exit:1' など）だけ。argv・出力・IP は入れない。"""
 
 
 def _check(res, name) -> None:
@@ -118,12 +126,11 @@ def _remove_lock(cfg) -> None:
 
 
 def _holds_ip(runner, cfg, dev=True) -> bool:
-    argv = ['ip', '-o', '-4', 'addr', 'show']
-    if dev:
-        argv += ['dev', cfg.interface]
-    res = runner.run(argv, timeout=10)
-    _check(res, 'ip show')
-    return f'inet {cfg.main_ip}/' in res.stdout.decode('utf-8', 'replace')
+    # 判定は毎分の見張り（tick）と同じ probe.holds_ip。ここでは確かめられないことを手順の失敗にする
+    held = probe.holds_ip(runner, cfg, cfg.main_ip, interface_only=dev)
+    if held is None:
+        raise _StepFailed('ip show failed')
+    return held
 
 
 def _add_ip(runner, cfg) -> None:
@@ -311,19 +318,62 @@ def run_failover(cfg, *, runner, http_get, alerts, now_fn, sleep=time.sleep) -> 
         _remove_lock(cfg)
 
 
-def run_boot(cfg, *, runner, alerts, now) -> str:
-    """予備機が本番中に再起動したときの復帰。メイン機がいると確かめられないなら IP は足さない。"""
+def _read_text(path) -> str:
+    return Path(path).read_text()
+
+
+def _wait_carrier(cfg, sleep, read_text) -> None:
+    """リンクが上がる（carrier が '1'）のを、2秒おきに最大30秒待つ。読めなければ待つのをやめて先へ進む。"""
+    path = f'/sys/class/net/{cfg.interface}/carrier'
+    waits = _CARRIER_WAIT_S // _CARRIER_EVERY_S
+    for i in range(waits + 1):
+        try:
+            if read_text(path).strip() == '1':
+                return
+        except (OSError, ValueError):  # インターフェースが下りている（EINVAL）・無い・中身が読めない
+            return
+        if i < waits:
+            sleep(_CARRIER_EVERY_S)
+
+
+def _boot_arp(runner, cfg, sleep) -> str:
+    """'present'（1回でもいる）・'absent'（「いない」が続けて2回）・'unknown'（合わせて6回で決まらない）。"""
+    absent = 0
+    for i in range(_BOOT_ARP_TRIES):
+        if i:
+            sleep(_BOOT_ARP_EVERY_S)
+        seen = probe.arp_present(runner, cfg, cfg.main_ip)
+        if seen is True:
+            return 'present'
+        # 確かめられない回（None）をはさむと「続けて」ではなくなる
+        absent = absent + 1 if seen is False else 0
+        if absent >= _BOOT_ABSENT_IN_A_ROW:
+            return 'absent'
+    return 'unknown'
+
+
+def run_boot(cfg, *, runner, alerts, now, sleep=time.sleep, read_text=_read_text) -> str:
+    """予備機が本番中に再起動したときの復帰。'standby'|'restored'|'conflict'|'unknown'。
+
+    メイン機がいないと確かめられない（いる・わからない）なら IP は足さない。わからないまま（'unknown'）は
+    ip_conflict も出さない（「ぶつかっています」とは言わない）。IP が無いままなら、毎分の見張りが3回目に知らせる。
+    """
     if not cfg.active_file.exists():
         return 'standby'
-    if probe.arp_present(runner, cfg, cfg.main_ip) is False:
-        _take_ip(runner, cfg, dev=False)
-        res = runner.run(cfg.compose_argv + ['up', '-d', '--no-build'], timeout=300)
-        if res.returncode != 0:
-            raise RuntimeError('レジの起動に失敗しました')
-        return 'restored'
-    alerts.fire('ip_conflict', messages.ip_conflict('メイン機の IP'), now, mention=True,
-                remind_every=timedelta(minutes=cfg.remind_minutes))
-    return 'conflict'
+    # リンクが上がる前の ARP は答えが返らず「いない」と出うるので、先に待つ
+    _wait_carrier(cfg, sleep, read_text)
+    seen = _boot_arp(runner, cfg, sleep)
+    if seen == 'present':
+        alerts.fire('ip_conflict', messages.ip_conflict('メイン機の IP'), now, mention=True,
+                    remind_every=timedelta(minutes=cfg.remind_minutes))
+        return 'conflict'
+    if seen == 'unknown':
+        return 'unknown'
+    _take_ip(runner, cfg, dev=False)
+    res = runner.run(cfg.compose_argv + ['up', '-d', '--no-build'], timeout=300)
+    if res.returncode != 0:
+        raise RuntimeError('レジの起動に失敗しました')
+    return 'restored'
 
 
 def run_demote(cfg, *, runner, alerts, now) -> None:

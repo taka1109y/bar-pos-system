@@ -42,6 +42,23 @@ class ProbeTest(unittest.TestCase):
     def test_http_ok_unreachable_is_false(self):
         self.assertFalse(probe.http_ok('http://127.0.0.1:9/', timeout=1))
 
+    def test_holds_ip(self):
+        # どのインターフェースでも見る（切り替え・待機へ戻すと同じ判定）。前方が同じだけの別のアドレスは数えない
+        out = (b'1: lo    inet 127.0.0.1/8 scope host lo\n'
+               b'2: eth0    inet MAIN_IP/24 brd X scope global eth0\n')
+        r = FakeRunner([(['ip'], Result(0, out, b''))])
+        self.assertIs(probe.holds_ip(r, self.cfg, 'MAIN_IP'), True)
+        self.assertEqual(r.calls[0], ['ip', '-o', '-4', 'addr', 'show'])
+        self.assertIs(probe.holds_ip(r, self.cfg, 'MAIN_I'), False)
+        self.assertIs(probe.holds_ip(r, self.cfg, 'STANDBY_IP'), False)
+        probe.holds_ip(r, self.cfg, 'MAIN_IP', interface_only=True)
+        self.assertEqual(r.calls[-1], ['ip', '-o', '-4', 'addr', 'show', 'dev', self.cfg.interface])
+
+    def test_holds_ip_unknown_when_ip_fails(self):
+        for code in (1, 124, 127):
+            r = FakeRunner([(['ip'], Result(code, b'inet MAIN_IP/24', b''))])
+            self.assertIsNone(probe.holds_ip(r, self.cfg, 'MAIN_IP'))
+
 
 class MonitorTest(unittest.TestCase):
     def test_root_readonly(self):

@@ -4,11 +4,14 @@ import logging
 from datetime import timedelta
 from pathlib import Path
 
-from . import clock, db, images, messages, monitor, notify, probe, retention, snapshots, state
+from . import clock, db, failover, images, messages, monitor, notify, probe, retention, snapshots, state
 
 logger = logging.getLogger('barstandby.tick')
 
 _DAY = timedelta(hours=24)
+# 予備機が MAIN_IP を持っているかの知らせは、続けてこの回数で出す
+# （起動直後に boot がまだ IP を足していない間・待機へ戻す途中の誤報を避ける）
+_HOLD_AFTER = 3
 _JOURNAL = ['journalctl', '-k', '-p', 'err', '--since', '-15min', '--no-pager', '-q', '-o', 'cat']
 
 
@@ -102,7 +105,52 @@ def _images_due(cfg, st, now) -> bool:
     return now - clock.parse_iso(last) >= timedelta(minutes=cfg.image_sync_minutes) - timedelta(seconds=30)
 
 
-def _standby_health(cfg, runner, alerts, now, read_text, active, results):
+def _count(st, key) -> int:
+    n = st.get(key)
+    return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
+
+
+def _hold_watch(cfg, st, runner, alerts, now, active):
+    """予備機がメイン機の IP（MAIN_IP）を持っているか。返り値は持っているか（確かめられなければ None）。
+
+    本番中に持っていない・待機中に持ったまま（切り替え中を除く）が _HOLD_AFTER 回続いたら知らせる。
+    確かめられない回は、数も知らせも変えない。IP を自動で名乗り直したり外したりはしない
+    （待機へ戻す途中・起動時の復帰と取り合いになるため。直し方は通知の文と README に書く）。
+    """
+    held = probe.holds_ip(runner, cfg, cfg.main_ip)
+    if held is None:
+        return None
+    remind = timedelta(minutes=cfg.remind_minutes)
+    if active:
+        # 待機中の数・知らせは本番中には意味が無い。持ち越すと待機へ戻したときに早く・古い知らせが出る
+        st.pop('standby_holds_ip_count', None)
+        alerts.clear('standby_holds_ip', now)
+        if held:
+            st['active_ip_missing_count'] = 0
+            alerts.clear('active_ip_missing', now, messages.active_ip_ok())
+        else:
+            st['active_ip_missing_count'] = _count(st, 'active_ip_missing_count') + 1
+            if st['active_ip_missing_count'] >= _HOLD_AFTER:
+                alerts.fire('active_ip_missing', messages.active_ip_missing(), now, mention=True,
+                            remind_every=remind)
+        return held
+    st.pop('active_ip_missing_count', None)
+    alerts.clear('active_ip_missing', now)
+    if not held:
+        st['standby_holds_ip_count'] = 0
+        alerts.clear('standby_holds_ip', now, messages.standby_ip_released())
+    elif not failover.lock_held(cfg):
+        # 切り替えの最中（印がある）は、IP を名乗ってから本番中の印を残すまで待機中のまま持つので数えない
+        st['standby_holds_ip_count'] = _count(st, 'standby_holds_ip_count') + 1
+        if st['standby_holds_ip_count'] >= _HOLD_AFTER:
+            alerts.fire('standby_holds_ip', messages.standby_holds_ip(), now, mention=True,
+                        remind_every=remind)
+    return held
+
+
+def _standby_health(cfg, st, runner, alerts, now, read_text, active, results):
+    hold = {}
+
     def disk():
         pct = monitor.disk_free_pct(cfg.state_dir)
         if pct < cfg.disk_free_min_pct:
@@ -123,6 +171,10 @@ def _standby_health(cfg, runner, alerts, now, read_text, active, results):
             alerts.fire('storage_error', messages.storage_error(now), now, remind_every=_DAY)
         return 'ok'
 
+    def held():
+        hold['held'] = _hold_watch(cfg, st, runner, alerts, now, active)
+        return 'ok'
+
     def ip():
         targets = [('予備機の IP', cfg.standby_ip)]
         if active:
@@ -133,14 +185,16 @@ def _standby_health(cfg, runner, alerts, now, read_text, active, results):
             alerts.fire('ip_conflict', messages.ip_conflict(hit), now, mention=True,
                         remind_every=timedelta(minutes=cfg.remind_minutes))
             return 'ok'
-        if all(r is False for _, r in seen):
+        # 本番中は、予備機が MAIN_IP を持っていると確かめられた回だけ消す
+        # （持っていなければ、メイン機の IP に誰も答えないのは当たり前で、解消したとは言えない）
+        if all(r is False for _, r in seen) and (not active or hold.get('held') is True):
             alerts.clear('ip_conflict', now, messages.ip_conflict_ok())
             return 'ok'
         return 'ok'
 
-    # 3つは互いに独立（1つの失敗で残りを見損なわない）
+    # 互いに独立（1つの失敗で残りを見損なわない）。ip は held の結果を使うので後
     sub = {}
-    for name, fn in (('disk', disk), ('storage', storage), ('ip', ip)):
+    for name, fn in (('disk', disk), ('storage', storage), ('hold', held), ('ip', ip)):
         _guard(name, sub, fn)
     results['health'] = 'error' if 'error' in sub.values() else 'ok'
 
@@ -187,7 +241,7 @@ def run_tick(cfg, secrets, *, runner, http_get, transport_for, alerts, now,
     _guard('prune', results, lambda: (retention.prune(cfg, now), 'ok')[1])
 
     # 5. 予備機自身の見張り
-    _standby_health(cfg, runner, alerts, now, read_text, active, results)
+    _standby_health(cfg, st, runner, alerts, now, read_text, active, results)
 
     # 6. 本番中の念押し
     if active:

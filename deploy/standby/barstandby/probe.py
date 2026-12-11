@@ -1,4 +1,4 @@
-"""外から確かめる道具（HTTP・ARP・予備機のアプリの版）。判断は呼び出し側で行う。"""
+"""外から確かめる道具（HTTP・ARP・予備機が持つ IP・予備機のアプリの版）。判断は呼び出し側で行う。"""
 import re
 import urllib.error
 import urllib.request
@@ -29,6 +29,19 @@ def arp_present(runner, cfg, ip):
     if res.returncode == 1:
         return True
     return None
+
+
+def holds_ip(runner, cfg, ip, *, interface_only=False):
+    """予備機自身がこの IP を持っているか。interface_only なら cfg.interface だけ、既定はどのインターフェースでも。
+    ip コマンドが失敗したら None（わからない）。"""
+    argv = ['ip', '-o', '-4', 'addr', 'show']
+    if interface_only:
+        argv += ['dev', cfg.interface]
+    res = runner.run(argv, timeout=10)
+    if res.returncode != 0:
+        return None
+    # 末尾の / まで見るので、前方が同じだけの別のアドレス（…1 と …10 など）は数えない
+    return f'inet {ip}/' in res.stdout.decode('utf-8', 'replace')
 
 
 def announce_ip(runner, cfg, ip) -> None:

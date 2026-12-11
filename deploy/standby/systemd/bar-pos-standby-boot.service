@@ -6,7 +6,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/bar-pos-standby boot
-# 既定の 90 秒では起動直後の compose up が間に合わない。run_boot の compose の時間切れ 300 秒に arping・ip の余裕を足して 420 秒
+# 既定の 90 秒では起動直後の compose up が間に合わない。run_boot の待ち（リンク 30 秒＋ARP 約45 秒（6回×3秒＋間5秒×5）
+# ＋ip 20 秒＋知らせの arping 約6 秒）に compose の時間切れ 300 秒を足して約400 秒。余裕を見て 420 秒
 TimeoutStartSec=420
 # 秘密に触れる処理で作るファイルは、自分以外に読ませない
 UMask=0077

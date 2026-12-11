@@ -4,6 +4,7 @@ import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 from barstandby import messages, notify
 from tests.helpers import at
@@ -130,6 +131,22 @@ class MessagesTest(unittest.TestCase):
         self.assertEqual(messages.failover_failed('写しを戻す'), '予備機への切り替えに失敗しました（写しを戻す）。オーナーに連絡してください。')
         self.assertEqual(messages.active_remind(t), '予備機で営業中です（12/10 21:06 に切り替え）。メイン機を戻す作業が残っています。')
         self.assertEqual(messages.demoted(), '予備機を待機に戻しました。')
+
+    def test_ip_hold_and_boot_copy(self):
+        # 計画の表に無く、最後の確認の決め（final-findings.md の A1・A2・A4）で足した文面
+        self.assertEqual(messages.active_ip_missing(),
+                         '予備機で営業中ですが、予備機がメイン機の IP を持っていません（店の端末がレジにつながりません）。'
+                         'メイン機が LAN から外れていることを確かめてから、予備機の電源を抜いて挿し直してください。')
+        self.assertEqual(messages.active_ip_ok(), '予備機がメイン機の IP を持ちました（店の端末がレジにつながります）。')
+        self.assertEqual(messages.standby_holds_ip(),
+                         '予備機は待機中ですが、メイン機の IP を持ったままです（メイン機とぶつかります）。'
+                         'オーナーは手順書の「切り替えが失敗したとき」を見て外してください。')
+        self.assertEqual(messages.standby_ip_released(), '予備機がメイン機の IP を外しました。')
+        self.assertEqual(messages.boot_failed(), '予備機を再起動しましたが、レジを戻せませんでした。オーナーに連絡してください。')
+
+    def test_standby_holds_ip_points_to_a_real_readme_heading(self):
+        readme = (Path(__file__).resolve().parent.parent / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('### 切り替えが失敗したとき\n', readme)
 
     def test_utc_input_is_shown_in_jst(self):
         from datetime import timezone

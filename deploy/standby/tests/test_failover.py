@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from barstandby import failover
-from barstandby.__main__ import install_sigterm_as_exception
+from barstandby.__main__ import boot_and_notify, install_sigterm_as_exception
 from barstandby.alerts import AlertBook
 from barstandby.runner import Result
 from barstandby.state import read_json
@@ -507,18 +507,38 @@ class RollbackTest(Base):
         self.assertIn('exit:1', '\n'.join(lg.output))
 
 
-class BootTest(Base):
+class BootBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.sleeps = []           # 偽の sleep に渡された秒
+        self.carrier = ['1']       # 読むたびに先頭から返す（最後の1つは返し続ける）。例外を入れると投げる
+        self.carrier_paths = []
+
+    def read_text(self, path):
+        self.carrier_paths.append(path)
+        v = self.carrier.pop(0) if len(self.carrier) > 1 else self.carrier[0]
+        if isinstance(v, BaseException):
+            raise v
+        return v
+
     def boot(self, r=None):
         self.r = r or self.runner()
-        return failover.run_boot(self.cfg, runner=self.r, alerts=self.alerts, now=NOW)
+        return failover.run_boot(self.cfg, runner=self.r, alerts=self.alerts, now=NOW,
+                                 sleep=self.sleeps.append, read_text=self.read_text)
 
     def activate(self):
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self.cfg.active_file.write_text('{}')
 
+    def arp_d(self):
+        return [a for a in self.r.calls if a[:2] == ['arping', '-D']]
+
+
+class BootTest(BootBase):
     def test_standby_when_not_active(self):
         self.assertEqual(self.boot(), 'standby')
         self.assertEqual(self.r.calls, [])
+        self.assertEqual((self.carrier_paths, self.sleeps), ([], []))
 
     def test_boot_restores_when_main_absent(self):
         self.activate()
@@ -527,6 +547,9 @@ class BootTest(Base):
         self.assertIn(['ip', 'addr', 'add', 'MAIN_IP/24', 'dev', 'eth0'], c)
         self.assertTrue(any(a[:2] == ['arping', '-U'] for a in c))
         self.assertEqual(c[-1][-3:], ['up', '-d', '--no-build'])
+        self.assertEqual(len(self.arp_d()), 2)  # 「いない」が2回続いてから名乗る
+        self.assertEqual(self.sleeps, [5])
+        self.assertEqual(self.sent, [])
 
     def test_boot_does_not_add_ip_twice(self):
         self.activate()
@@ -534,20 +557,119 @@ class BootTest(Base):
         self.assertEqual(self.boot(), 'restored')
         self.assertFalse(any(a[:3] == ['ip', 'addr', 'add'] for a in self.r.calls))
 
+    def test_boot_waits_for_carrier_before_arp(self):
+        self.activate()
+        self.carrier = ['0\n', '0\n', '1\n']
+        self.assertEqual(self.boot(), 'restored')
+        self.assertEqual(self.carrier_paths, ['/sys/class/net/eth0/carrier'] * 3)
+        self.assertEqual(self.sleeps, [2, 2, 5])  # リンクを2秒おきに待ってから、ARP を5秒おきに
+
+    def test_boot_carrier_wait_is_at_most_30s(self):
+        self.activate()
+        self.carrier = ['0\n']
+        self.assertEqual(self.boot(), 'restored')
+        self.assertEqual(self.sleeps, [2] * 15 + [5])
+        self.assertEqual(len(self.carrier_paths), 16)
+
+    def test_boot_unreadable_carrier_goes_on(self):
+        self.activate()
+        self.carrier = [OSError(22, 'Invalid argument')]
+        self.assertEqual(self.boot(), 'restored')
+        self.assertEqual(len(self.carrier_paths), 1)
+        self.assertEqual(self.sleeps, [5])
+
+    def test_boot_unknown_then_absent_twice_restores(self):
+        # 最後の確認の担当の試しと同じ流れ（最初は確かめられず、次から「いない」）
+        self.activate()
+        self.arp_seq = [2, 0, 0]
+        self.assertEqual(self.boot(), 'restored')
+        self.assertEqual(len(self.arp_d()), 3)
+        self.assertEqual(self.sleeps, [5, 5])
+        self.assertIn(['ip', 'addr', 'add', 'MAIN_IP/24', 'dev', 'eth0'], self.r.calls)
+        self.assertEqual(self.r.calls[-1][-3:], ['up', '-d', '--no-build'])
+
+    def test_boot_absent_must_be_twice_in_a_row(self):
+        self.activate()
+        self.arp_seq = [0, 2, 0, 0]
+        self.assertEqual(self.boot(), 'restored')
+        self.assertEqual(len(self.arp_d()), 4)
+
     def test_boot_does_not_take_ip_when_main_present(self):
         self.activate()
         self.arp = 1
         self.assertEqual(self.boot(), 'conflict')
         self.assertFalse(any(a[:2] == ['ip', 'addr'] for a in self.r.calls))
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn('<@x>', self.sent[0])
+        self.assertEqual(len(self.arp_d()), 1)  # 1回でもいれば止める
+        self.assertEqual(self.sent, ['<@x> 店内で IP アドレスがぶつかっています（メイン機の IP）。オーナーに連絡してください。'])
         self.assertTrue(self.alerts.is_active('ip_conflict'))
 
-    def test_boot_unknown_arp_is_conflict(self):
+    def test_boot_absent_then_present_does_not_take_ip(self):
+        self.activate()
+        self.arp_seq = [0, 1]
+        self.assertEqual(self.boot(), 'conflict')
+        self.assertFalse(any(a[0] == 'ip' for a in self.r.calls))
+        self.assertFalse(any(a[:2] == ['docker', 'compose'] for a in self.r.calls))
+        self.assertTrue(self.alerts.is_active('ip_conflict'))
+
+    def test_boot_unknown_six_times_is_unknown_without_conflict(self):
         self.activate()
         self.arp = 2
-        self.assertEqual(self.boot(), 'conflict')
-        self.assertFalse(any(a[:2] == ['ip', 'addr'] for a in self.r.calls))
+        self.assertEqual(self.boot(), 'unknown')
+        self.assertEqual(len(self.arp_d()), 6)
+        self.assertEqual(self.sleeps, [5] * 5)
+        self.assertFalse(any(a[0] == 'ip' for a in self.r.calls))
+        self.assertFalse(any(a[:2] == ['docker', 'compose'] for a in self.r.calls))
+        self.assertEqual(self.sent, [])  # 確かめられないことを「ぶつかっています」とは言わない
+        self.assertFalse(self.alerts.is_active('ip_conflict'))
+
+
+BOOT_FAILED = '<@x> 予備機を再起動しましたが、レジを戻せませんでした。オーナーに連絡してください。'
+
+
+class BootNoticeTest(BootBase):
+    """bar-pos-standby boot の知らせの部分（最後の確認の A4）。"""
+
+    def run_cli_boot(self):
+        self.r = self.runner()
+        return boot_and_notify(self.cfg, runner=self.r, alerts=self.alerts, now=NOW,
+                               sleep=self.sleeps.append, read_text=self.read_text)
+
+    def test_exception_sends_one_mention_notice(self):
+        self.activate()
+        self.compose_fail = 'up'
+        with self.assertLogs('barstandby.cli', 'ERROR') as lg:
+            code = self.run_cli_boot()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sent, [BOOT_FAILED])
+        text = '\n'.join(lg.output)
+        self.assertIn('RuntimeError', text)
+        self.assertNotIn('レジの起動に失敗しました', text)  # 例外の文面は出さない（型名だけ）
+
+    def test_ip_failure_is_also_notified(self):
+        self.activate()
+        r = self.runner()
+        r.rules = [(p, x) for p, x in r.rules if p != ['ip', '-o']] + [(['ip', '-o'], Result(1, b'', b''))]
+        self.r = r
+        with self.assertLogs('barstandby.cli', 'ERROR'):
+            code = boot_and_notify(self.cfg, runner=r, alerts=self.alerts, now=NOW,
+                                   sleep=self.sleeps.append, read_text=self.read_text)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sent, [BOOT_FAILED])
+
+    def test_unknown_and_restored_are_zero_and_silent(self):
+        self.activate()
+        self.arp = 2
+        self.assertEqual(self.run_cli_boot(), 0)
+        self.arp = 0
+        self.assertEqual(self.run_cli_boot(), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_conflict_is_zero(self):
+        self.activate()
+        self.arp = 1
+        self.assertEqual(self.run_cli_boot(), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn('レジを戻せませんでした', self.sent[0])
 
 
 class DemoteTest(Base):

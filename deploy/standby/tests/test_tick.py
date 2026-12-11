@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from datetime import timedelta
@@ -48,11 +49,14 @@ class TickBase(unittest.TestCase):
         self.journal = b''
         self.git_sha = SHA
         self.pg = b'160004\n'
+        self.ip_show = b''     # ip -o -4 addr show の出力（既定は MAIN_IP を持っていない）
+        self.ip_rc = 0
         self.runner = FakeRunner([
             (['arping'], lambda argv, kw: Result(self.arp.get(argv[-1], 0), b'', b'')),
             (['git'], lambda argv, kw: Result(0, (self.git_sha + '\n').encode(), b'')),
             (['journalctl'], lambda argv, kw: Result(0, self.journal, b'')),
             (['docker'], lambda argv, kw: Result(0, self.pg, b'')),
+            (['ip'], lambda argv, kw: Result(self.ip_rc, self.ip_show, b'')),
         ])
         self.secrets = Secrets(None, '', None)
 
@@ -257,6 +261,144 @@ class HealthTest(TickBase):
         self.arp = {self.cfg.standby_ip: 2}
         self.tk(T0)
         self.assertEqual(self.sent, [])
+
+
+HELD = b'2: eth0    inet MAIN_IP/24 brd X scope global eth0\n'
+MISSING = ('@m 予備機で営業中ですが、予備機がメイン機の IP を持っていません（店の端末がレジにつながりません）。'
+           'メイン機が LAN から外れていることを確かめてから、予備機の電源を抜いて挿し直してください。')
+HELD_AGAIN = '予備機がメイン機の IP を持ちました（店の端末がレジにつながります）。'
+STILL_HELD = ('@m 予備機は待機中ですが、メイン機の IP を持ったままです（メイン機とぶつかります）。'
+              'オーナーは手順書の「切り替えが失敗したとき」を見て外してください。')
+RELEASED = '予備機がメイン機の IP を外しました。'
+
+
+class HoldIpTest(TickBase):
+    """予備機が MAIN_IP を持っているか（最後の確認の A1・A2）。"""
+
+    def activate(self):
+        write_json(self.cfg.active_file, {'since': '2026-12-11T20:50:00+09:00'})
+
+    def minutes(self, *ms):
+        for m in ms:
+            self.tk(T0 + timedelta(minutes=m))
+
+    def ip_calls(self):
+        return [c for c in self.runner.calls if c[0] == 'ip']
+
+    def test_active_ip_missing_on_third_tick_with_reminder(self):
+        self.activate()
+        self.minutes(0, 1)
+        self.assertEqual(self.sent, [])  # 起動直後に boot がまだ IP を足していない間は知らせない
+        self.minutes(2)
+        self.assertEqual(self.sent, [MISSING])
+        self.minutes(3, 61)
+        self.assertEqual(self.sent, [MISSING])
+        self.minutes(62)  # remind_minutes（60分）ごとに念押し
+        self.assertEqual(self.sent, [MISSING, MISSING])
+        self.assertEqual(self.ip_calls()[0], ['ip', '-o', '-4', 'addr', 'show'])  # どのインターフェースでも
+
+    def test_ip_conflict_not_cleared_while_ip_missing(self):
+        self.activate()
+        self.alerts.fire('ip_conflict', 'ぶつかり', T0 - timedelta(minutes=5), mention=True)
+        self.sent.clear()
+        self.arp = {self.cfg.main_ip: 0, self.cfg.standby_ip: 0}  # ARP は全部「いない」
+        self.minutes(0, 1, 2)
+        self.assertTrue(self.alerts.is_active('ip_conflict'))
+        self.assertNotIn('IP アドレスのぶつかりが解消しました。', self.sent)
+        self.assertEqual(self.sent, [MISSING])
+
+    def test_ip_back_clears_and_resets_count(self):
+        self.activate()
+        self.alerts.fire('ip_conflict', 'ぶつかり', T0 - timedelta(minutes=5), mention=True)
+        self.sent.clear()
+        self.minutes(0, 1, 2)
+        self.ip_show = HELD
+        self.minutes(3)
+        self.assertEqual(self.sent, [MISSING, HELD_AGAIN, 'IP アドレスのぶつかりが解消しました。'])
+        self.assertFalse(self.alerts.is_active('active_ip_missing'))
+        self.assertEqual(self.state()['active_ip_missing_count'], 0)
+        # 数は0に戻っている（また2回持っていなくても知らせない）
+        self.ip_show = b''
+        self.minutes(4, 5)
+        self.assertEqual(self.sent.count(MISSING), 1)
+
+    def test_active_ip_check_failure_changes_nothing(self):
+        self.activate()
+        self.minutes(0, 1)
+        self.ip_rc = 1  # ip が失敗＝わからない回は、数も知らせも変えない
+        self.minutes(2, 3, 4)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.state()['active_ip_missing_count'], 2)
+        self.ip_rc = 0
+        self.minutes(5)
+        self.assertEqual(self.sent, [MISSING])
+
+    def test_hold_check_exception_does_not_stop_tick(self):
+        self.activate()
+        self.alerts.fire('ip_conflict', 'ぶつかり', T0 - timedelta(minutes=5))
+        self.sent.clear()
+
+        def boom(argv, kw):
+            raise RuntimeError('secret-ish')
+        self.runner.rules = [(p, r) for p, r in self.runner.rules if p != ['ip']] + [(['ip'], boom)]
+        with self.assertLogs('barstandby.tick', 'WARNING') as cm:
+            res = self.tk(T0)
+        self.assertIn('RuntimeError', '\n'.join(cm.output))
+        self.assertNotIn('secret-ish', '\n'.join(cm.output))
+        self.assertEqual(res['health'], 'error')
+        self.assertTrue(any(c[0] == 'arping' for c in self.runner.calls))  # ARP の見張りは続く
+        self.assertTrue(self.alerts.is_active('ip_conflict'))  # 持っているか分からないので消さない
+        self.assertEqual(res['active'], 'ok')
+
+    def test_standby_holds_ip_on_third_tick(self):
+        self.ip_show = HELD
+        self.minutes(0, 1)
+        self.assertEqual(self.sent, [])
+        self.minutes(2)
+        self.assertEqual(self.sent, [STILL_HELD])
+        self.minutes(62)
+        self.assertEqual(self.sent, [STILL_HELD, STILL_HELD])
+        self.ip_show = b''
+        self.minutes(63)
+        self.assertEqual(self.sent[-1], RELEASED)
+        self.assertFalse(self.alerts.is_active('standby_holds_ip'))
+        self.assertEqual(self.state()['standby_holds_ip_count'], 0)
+
+    def test_standby_not_counted_while_failover_running(self):
+        from barstandby import failover
+        self.ip_show = HELD
+        lock = failover.lock_path(self.cfg)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(str(os.getpid()))  # 生きている持ち主＝切り替え中
+        self.minutes(0, 1, 2, 3, 4)
+        self.assertEqual(self.sent, [])
+        lock.unlink()
+        self.minutes(5, 6)
+        self.assertEqual(self.sent, [])
+        self.minutes(7)
+        self.assertEqual(self.sent, [STILL_HELD])
+
+    def test_standby_ip_check_failure_changes_nothing(self):
+        self.ip_show = HELD
+        self.minutes(0, 1)
+        self.ip_rc = 2
+        self.minutes(2, 3)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.state()['standby_holds_ip_count'], 2)
+
+    def test_counts_do_not_carry_over_between_modes(self):
+        # 待機中に2回持っていた → 切り替えて本番中 → 待機へ戻す。前の形の数・知らせは持ち越さない
+        self.ip_show = HELD
+        self.minutes(0, 1)
+        self.activate()
+        self.ip_show = b''
+        self.minutes(2, 3)
+        self.cfg.active_file.unlink()
+        self.ip_show = HELD
+        self.minutes(4, 5)
+        self.assertEqual(self.sent, [])
+        self.minutes(6)
+        self.assertEqual(self.sent, [STILL_HELD])
 
 
 if __name__ == '__main__':
