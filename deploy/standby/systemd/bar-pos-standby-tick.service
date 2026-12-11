@@ -1,5 +1,8 @@
 [Unit]
 Description=予備機: 毎分の見張りと写し取り
+# 再起動の直後は、毎分の処理を起動時の戻し（boot）が終わるまで待たせる。待たせないと、boot が IP を名乗る前に
+# 「IP を持っていません」の知らせが誤って出て、店の人に電源の入れ直しを指示してしまう。順番だけ（Wants・Requires は付けない）
+After=bar-pos-standby-boot.service
 
 [Service]
 Type=oneshot

@@ -31,6 +31,18 @@ def unit(name: str) -> str:
     return (SYSTEMD / name).read_text(encoding='utf-8')
 
 
+def unit_section(name: str, section: str) -> list[str]:
+    """ユニットの [section] の行（コメントと空行を除く）。"""
+    lines, inside = [], False
+    for line in unit(name).splitlines():
+        if line.startswith('['):
+            inside = line == f'[{section}]'
+            continue
+        if inside and line and not line.startswith(('#', ';')):
+            lines.append(line)
+    return lines
+
+
 def cli(*args, conf=None, input=None):
     argv = [sys.executable, '-m', 'barstandby']
     if conf is not None:
@@ -115,7 +127,19 @@ class UnitFilesTest(unittest.TestCase):
         self.assertNotIn('UMask', unit('bar-pos-standby-web.service'))
         self.assertIn('TimeoutStartSec=7500\n', unit('bar-pos-standby-offsite.service'))
         self.assertIn('TimeoutStopSec=300\n', unit('bar-pos-standby-failover.service'))
-        self.assertIn('TimeoutStartSec=420\n', unit('bar-pos-standby-boot.service'))
+        # 起動時の戻しの最悪の見積り（リンク 30＋ARP の試し直し≒155＋ip 20＋compose up 300 ≒ 505 秒）に余裕を見る
+        self.assertIn('TimeoutStartSec=600\n', unit('bar-pos-standby-boot.service'))
+
+    def test_tick_is_ordered_after_boot(self):
+        # 再起動の直後は、毎分の処理を起動時の戻し（boot）が終わるまで待たせる（誤った「IP を持っていません」を防ぐ）。
+        # 順番だけで、boot を引き込んだり、boot の成否に縛られたりはしない
+        tick = unit_section('bar-pos-standby-tick.service', 'Unit')
+        self.assertIn('After=bar-pos-standby-boot.service', tick)
+        for key in ('Wants=', 'Requires=', 'Requisite=', 'BindsTo=', 'PartOf='):
+            self.assertEqual([ln for ln in unit('bar-pos-standby-tick.service').splitlines()
+                              if ln.startswith(key)], [], key)
+        self.assertNotIn('After=bar-pos-standby-boot.service',
+                         '\n'.join(unit_section('bar-pos-standby-tick.service', 'Service')))
 
     def test_web_unit_user_and_no_nonewprivileges(self):
         web = unit('bar-pos-standby-web.service')

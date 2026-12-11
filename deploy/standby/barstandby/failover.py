@@ -30,8 +30,8 @@ _HEALTH_TIMEOUT_S = 120
 _MAX_SNAPSHOT_TRIES = 3
 _STOP_PULL_INDEX = 1
 _TAKEOVER_INDEX = 3
-# 起動時の復帰（run_boot）の待ち。boot.service の TimeoutStartSec=420 に収まるようにする
-# （リンク 30 秒＋ARP 約45 秒（6回×3秒＋間5秒×5）＋ip 20 秒＋知らせの arping 約6 秒＋compose up 300 秒）
+# 起動時の復帰（run_boot）の待ち。boot.service の TimeoutStartSec=600 に収まるようにする
+# （最悪の見積りは boot.service のコメント: リンク 30＋ARP の試し直し≒155＋ip 20＋compose up 300 ≒ 505 秒）
 _CARRIER_WAIT_S = 30
 _CARRIER_EVERY_S = 2
 _BOOT_ARP_TRIES = 6
