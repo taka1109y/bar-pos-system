@@ -18,12 +18,15 @@ _COUNTS_SQL = (
     "'order_items', (SELECT count(*) FROM order_items), "
     "'system_settings', (SELECT count(*) FROM system_settings))")
 
+# 赤伝票（receipt_type='red'・再発行待ち）は status='open' のまま元の卓に残るので、
+# レジの卓一覧（server/routes/orders.js）と同じく 'normal' か NULL だけを数える
 _OPEN_TABLES_SQL = """SELECT COALESCE(json_agg(row_to_json(x) ORDER BY x.id), '[]'::json) FROM (
   SELECT t.id, t.name, o.guest_count, o.total_amount::float AS total,
          to_char(max(oi.created_at) AT TIME ZONE 'Asia/Tokyo', 'HH24:MI') AS last_order
   FROM orders o JOIN tables t ON t.id = o.table_id
   LEFT JOIN order_items oi ON oi.order_id = o.id
   WHERE o.status = 'open'
+    AND (o.receipt_type = 'normal' OR o.receipt_type IS NULL)
   GROUP BY t.id, t.name, o.id, o.guest_count, o.total_amount
 ) x"""
 

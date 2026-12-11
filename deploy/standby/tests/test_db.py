@@ -125,6 +125,15 @@ class DbFunctionsTest(unittest.TestCase):
         with self.assertRaises(db.DbError):
             db.table_counts(r, self.cfg, 'x')
 
+    def test_open_tables_excludes_red_slips(self):
+        # 赤伝票（再発行待ち）は status='open' のまま元の卓に残る。レジの卓一覧（server/routes/orders.js）と同じく
+        # receipt_type が 'normal' か NULL のものだけを数える
+        r = FakeRunner([(['docker'], Result(0, b'[]', b''))])
+        self.assertEqual(db.open_tables(r, self.cfg, 'x'), [])
+        sql = r.calls[0][-1]
+        self.assertIn("WHERE o.status = 'open'", sql)
+        self.assertIn("AND (o.receipt_type = 'normal' OR o.receipt_type IS NULL)", sql)
+
     def test_open_tables_and_version(self):
         rows = [{'id': 1, 'name': 'A', 'guest_count': 2, 'total': 1500.0, 'last_order': '21:05'}]
         r = FakeRunner([(['docker'], Result(0, json.dumps(rows).encode(), b''))])
