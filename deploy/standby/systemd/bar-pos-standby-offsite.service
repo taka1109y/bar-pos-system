@@ -1,0 +1,9 @@
+[Unit]
+Description=予備機: 店の外への毎日のバックアップ
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bar-pos-standby offsite
+TimeoutStartSec=7500
+# 秘密に触れる処理で作るファイルは、自分以外に読ませない
+UMask=0077

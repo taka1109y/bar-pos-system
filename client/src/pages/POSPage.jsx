@@ -4,6 +4,8 @@ import { api } from '../api';
 import socket from '../socket';
 import usePriceStore from '../store/usePriceStore';
 import { useConnStore } from '../store/useConnStore';
+// 2026-12-10: 切断が1分続いたかの判定（大きな案内を出すため）
+import { isLongDisconnect } from '../utils/connStatus';
 import { getAudioCtx, playNotification } from '../utils/audioAlert';
 import ToastHost from '../components/ToastHost';
 import PanelBoundary from '../components/PanelBoundary';
@@ -91,6 +93,17 @@ const NAV_GROUPS = [
 export default function POSPage() {
   const queryClient = useQueryClient();
   const connected = useConnStore((s) => s.connected);
+  // 2026-12-10: 切断が始まった時刻（つながっている間は null）。切断が1分続いたら、メイン機が落ちたことに
+  // 気付けるよう大きな案内を出す（予備機への切り替えの手順書へ誘導する）
+  const disconnectedAt = useConnStore((s) => s.disconnectedAt);
+  const [connNow, setConnNow] = useState(() => Date.now());
+  useEffect(() => {
+    // 2026-12-10: 切れている間だけ5秒ごとに今の時刻を取り直す（つながっている間はタイマーを動かさない）
+    if (disconnectedAt == null) return;
+    const id = setInterval(() => setConnNow(Date.now()), 5000);
+    return () => clearInterval(id);
+  }, [disconnectedAt]);
+  const showLongDisconnect = !connected && isLongDisconnect(disconnectedAt, connNow);
   const [view, setView] = useState('pos');
   // サイドバー開閉(iPad横向き前提。既定=折りたたみ。localStorage で永続化)
   const [navOpen, setNavOpen] = useState(() => localStorage.getItem('pos.nav.open') === '1');
@@ -338,6 +351,18 @@ export default function POSPage() {
             )}
           </div>
         </header>
+
+        {/* 2026-12-10: 切断が1分続いたら大きな案内（メイン機が落ちたことに気付き、予備機への切り替えへ進めるように）。
+            ヘッダの小さな「再接続中…」はそのまま残す */}
+        {/* 2026-12-10: このプロジェクトは `* { margin: 0; padding: 0 }`（index.css・レイヤー外）が Tailwind の余白を
+            打ち消すため、margin は使わず、外側の枠に .ui-pad を付けて padding で余白を作る（.ui-pad 配下だけ padding が効く） */}
+        {showLongDisconnect && (
+          <div className="ui-pad px-4 py-3 flex-shrink-0">
+            <div role="alert" className="flex items-start gap-3 p-4 bg-red-50 border border-red-200 text-red-800 rounded-lg text-lg font-bold">
+              メイン機とつながりません。手順書を見て、切り替えページを開いてください
+            </div>
+          </div>
+        )}
 
         {/* view単位のエラーバウンダリ: 1画面の描画例外が全レジをリロードしないよう局所化 */}
         <PanelBoundary key={view} name={view}>

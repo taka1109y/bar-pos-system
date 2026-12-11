@@ -1,0 +1,9 @@
+[Unit]
+Description=予備機: 毎分の見張りのタイマー
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

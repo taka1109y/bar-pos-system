@@ -1,0 +1,53 @@
+# 予備機の設定の見本。実際の値は /etc/bar-pos-standby/standby.conf に書く（公開リポジトリには書かない）。
+# 必須は main.ip・main.ssh_user・standby.ip の3つ。ほかは書かなければ既定値。
+
+[main]
+ip = MAIN_IP
+ssh_user = <export-user>
+ssh_key = /etc/bar-pos-standby/ssh/id_ed25519
+known_hosts = /etc/bar-pos-standby/ssh/known_hosts
+
+[standby]
+ip = STANDBY_IP
+interface = eth0
+prefix_len = 24
+repo_dir = /opt/bar-pos-system
+compose_project = bar-pos-system
+data_dir = /var/lib/bar-pos-standby
+run_dir = /run/bar-pos-standby
+db_container = bar-pos-postgres
+db_user = bar
+db_name = bardb
+check_db_name = bardb_check
+# 戻し確認に使う権限を絞った DB ユーザー（既定のままでよい。確認のたびに無ければ作る）
+check_role = barstandby_check
+export_script = /usr/local/sbin/bar-pos-export
+
+[web]
+port = 8080
+root_helper = /usr/local/sbin/bar-pos-standby
+use_sudo = true
+
+[files]
+secrets = /etc/bar-pos-standby/secrets.conf
+pin = /etc/bar-pos-standby/pin.json
+offsite_env = /etc/bar-pos-standby/offsite.env
+
+[keep]
+all_hours = 2
+hourly_hours = 48
+daily_days = 30
+day_boundary_hour = 9
+
+[alerts]
+main_down_after = 3
+remind_minutes = 60
+pull_stale_minutes = 5
+disk_free_min_pct = 15
+
+[intervals]
+image_sync_minutes = 10
+
+[pin]
+max_failures = 5
+lock_minutes = 5

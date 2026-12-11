@@ -87,7 +87,15 @@ export default function TableGrid({ tables, openOrders = [], selectedTableId, on
                 ? 'bg-primary-50 border-primary-100 text-primary-600'
                 : 'bg-surface-sunken border-line text-faint'
             }`}>
-              {isCounter ? 'カウンター' : 'テーブル'}
+              {/* 常連客の名前がある卓は、帯の「カウンター／テーブル」を名前に置き換える（承認済みの置き換え）。
+                  名前は帯の文字（10px）より少し大きい12px、行の高さは帯と同じ15px（10px×1.5）にして帯の高さを変えない。
+                  長い名前は … で切る。置き換える前の行:
+                  旧: {isCounter ? 'カウンター' : 'テーブル'} */}
+              {order?.customer_name ? (
+                <span className="block whitespace-nowrap overflow-hidden text-ellipsis normal-case tracking-normal text-[12px] leading-[15px]">
+                  {order.customer_name}
+                </span>
+              ) : (isCounter ? 'カウンター' : 'テーブル')}
             </div>
 
             {/* コンテンツ */}

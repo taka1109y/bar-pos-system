@@ -58,7 +58,18 @@ export default function TableCard({
           }`}
           style={{ fontSize: sz(10), padding: `${sz(6)} ${sz(12)}` }}
         >
-          {isCounter ? 'カウンター' : 'テーブル'}
+          {/* 常連客の名前がある卓は、帯の「カウンター／テーブル」を名前に置き換える（承認済みの置き換え）。
+              名前は帯の文字（10）より少し大きい12、行の高さは帯と同じ15（10×1.5。どれも縮尺 --s 倍）にして帯の高さを変えない。
+              長い名前は … で切る。置き換える前の行:
+              旧: {isCounter ? 'カウンター' : 'テーブル'} */}
+          {order?.customer_name ? (
+            <span
+              className="block whitespace-nowrap overflow-hidden text-ellipsis normal-case tracking-normal"
+              style={{ fontSize: sz(12), lineHeight: sz(15) }}
+            >
+              {order.customer_name}
+            </span>
+          ) : (isCounter ? 'カウンター' : 'テーブル')}
         </div>
       )}
 
@@ -72,6 +83,10 @@ export default function TableCard({
           style={{ fontSize: sz(14) }}
         >
           {table.name}
+          {/* 極小カード（高さ1マス）は帯が無いので、卓名の後ろに常連客の名前を続ける（卓名と一緒に … で切る） */}
+          {tiny && order?.customer_name && (
+            <span className="font-medium text-body" style={{ marginLeft: sz(6) }}>{order.customer_name}</span>
+          )}
         </p>
 
         {tiny ? (

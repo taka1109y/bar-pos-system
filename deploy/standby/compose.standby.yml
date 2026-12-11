@@ -1,0 +1,10 @@
+# 予備機だけで docker-compose.yml に重ねる上書き（barstandby の compose_argv が -f で指定する）。
+# メニュー画像は名前付きボリュームではなく、写し取りが置く /var/lib/bar-pos-standby/uploads を使う。
+# compose は同じコンテナ内の道の volumes を上書きで置き換える。この道を変えるときは standby.conf の data_dir も合わせること。
+services:
+  server:
+    volumes:
+      - /var/lib/bar-pos-standby/uploads:/app/uploads
+  client:
+    volumes:
+      - /var/lib/bar-pos-standby/uploads:/usr/share/nginx/html/uploads

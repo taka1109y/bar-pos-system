@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>予備機への切り替え</title>
+<style>
+  /* 外から何も読み込まない（フォントも端末のものだけ）。離れて読めるよう大きく */
+  body { font-family: "Hiragino Sans", "Yu Gothic", "Meiryo", "Noto Sans CJK JP", sans-serif;
+         font-size: 22px; line-height: 1.6; margin: 0; padding: 24px; color: #111; background: #fff; }
+  main { max-width: 900px; margin: 0 auto; }
+  h1 { font-size: 30px; margin: 0 0 16px; }
+  #message { font-size: 32px; font-weight: bold; padding: 20px; border: 4px solid #333;
+             border-radius: 8px; margin: 0 0 16px; background: #f3f3f3; }
+  #message.ready { border-color: #0a6; background: #e6f7ee; }
+  #message.unplug, #message.locked, #message.unknown, #message.no_snapshot, #message.main_up
+    { border-color: #b30; background: #fdeee8; }
+  #message.running, #message.active { border-color: #06c; background: #e8f1fd; }
+  #snapline { margin: 0 0 12px; }
+  #warnings { margin: 0 0 16px; padding: 0; list-style: none; }
+  #warnings li { font-size: 22px; font-weight: bold; padding: 10px 14px; margin: 0 0 8px;
+                 border: 3px solid #c80; background: #fff6e0; border-radius: 6px; }
+  form { margin: 16px 0; }
+  label { display: block; font-size: 22px; margin-bottom: 6px; }
+  input#pin { font-size: 32px; width: 12em; max-width: 100%; padding: 10px; box-sizing: border-box;
+              border: 3px solid #333; border-radius: 6px; letter-spacing: 0.2em; }
+  input#pin:disabled { background: #ddd; border-color: #aaa; }
+  button { display: block; margin-top: 16px; font-size: 28px; font-weight: bold; padding: 16px 28px;
+           border: 4px solid #063; background: #0a6; color: #fff; border-radius: 8px; cursor: pointer; }
+  button:disabled { background: #ccc; border-color: #999; color: #666; cursor: not-allowed; }
+  #result { font-size: 24px; font-weight: bold; color: #b30; min-height: 1.6em; margin: 8px 0; }
+  #after { margin-top: 24px; }
+  #after .line { font-size: 28px; font-weight: bold; margin: 0 0 10px; }
+  table { border-collapse: collapse; width: 100%; font-size: 22px; margin: 12px 0; }
+  th, td { border: 2px solid #666; padding: 8px 12px; text-align: left; }
+  td.num { text-align: right; }
+  th { background: #eee; }
+  ol.steps { padding-left: 1.6em; }
+  ol.steps li { margin: 4px 0; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>予備機への切り替え</h1>
+  <div id="message" role="status" aria-live="polite">読み込み中…</div>
+  <p id="snapline"></p>
+  <ul id="warnings"></ul>
+  <form id="form" autocomplete="off">
+    <label for="pin">暗証番号（紙の手順書にあります）</label>
+    <input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="16" disabled>
+    <button id="go" type="submit" disabled>予備機に切り替える</button>
+  </form>
+  <div id="result" role="alert"></div>
+  <section id="after" class="hidden">
+    <div id="afterlines"></div>
+    <table id="tables" class="hidden">
+      <thead><tr><th>卓</th><th>人数</th><th>合計</th><th>最後の注文</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <ol id="steps" class="steps"></ol>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+  // DB から来た文字（卓の名前など）は textContent だけで入れる
+  var UNKNOWN = 'メイン機の状態を確かめられません。オーナーに連絡してください';
+  var REASONS = {
+    bad_pin: '暗証番号が違います',
+    locked: '暗証番号を続けて間違えたため、しばらく押せません',
+    not_set: '暗証番号が設定されていません。オーナーに連絡してください'
+  };
+  var OTHER = '状態が変わりました。画面の案内に従ってください';
+  var STATUS_WORD = { pending: '待ち', running: '実行中', ok: '済み', failed: '失敗' };
+
+  var $ = function (id) { return document.getElementById(id); };
+  var busy = false;
+  var allowed = false;
+
+  function setText(el, text) { el.textContent = text == null ? '' : String(text); }
+  function clear(el) { while (el.firstChild) { el.removeChild(el.firstChild); } }
+  function add(parent, tag, text, cls) {
+    var e = document.createElement(tag);
+    if (text != null) { e.textContent = text; }
+    if (cls) { e.className = cls; }
+    parent.appendChild(e);
+    return e;
+  }
+  function yen(v) {
+    var n = Number(v);
+    return isNaN(n) ? String(v) : '¥' + n.toLocaleString('en-US');
+  }
+  function lastOrder(v) {
+    // 本物は 'HH:MM'（null もある）。ISO で来たら時刻部分、それ以外は空
+    if (typeof v === 'string' && /^\d\d:\d\d$/.test(v)) { return v; }
+    return hms(v);
+  }
+  function hms(iso) {
+    // 2026-12-10T21:06:40+09:00 の時刻部分をそのまま出す（JST で書かれている）
+    return typeof iso === 'string' && iso.length >= 19 ? iso.slice(11, 19) : '';
+  }
+
+  function refreshButton() {
+    $('go').disabled = !(allowed && !busy);
+    $('pin').disabled = !(allowed && !busy);
+  }
+
+  function render(data) {
+    var p = data && data.page;
+    if (!p) { p = { key: 'unknown', message: UNKNOWN, button: false, warnings: [], after: null }; }
+    var m = $('message');
+    m.className = p.key || '';
+    setText(m, p.message);
+    setText($('snapline'), p.snapshot_line || '');
+    var w = $('warnings');
+    clear(w);
+    (p.warnings || []).forEach(function (t) { add(w, 'li', t); });
+    allowed = p.button === true;
+    refreshButton();
+    var a = p.after, sec = $('after');
+    if (!a) { sec.className = 'hidden'; return; }
+    sec.className = '';
+    var lines = $('afterlines');
+    clear(lines);
+    (a.lines || []).forEach(function (t) { add(lines, 'p', t, 'line'); });
+    var tb = $('tables'), body = tb.querySelector('tbody');
+    clear(body);
+    (a.tables || []).forEach(function (t) {
+      var tr = add(body, 'tr');
+      add(tr, 'td', t.name);
+      add(tr, 'td', t.guests == null ? '' : t.guests + ' 名', 'num');
+      add(tr, 'td', yen(t.total), 'num');
+      add(tr, 'td', lastOrder(t.last_order));
+    });
+    tb.className = (a.tables || []).length ? '' : 'hidden';
+    var ol = $('steps');
+    clear(ol);
+    (a.steps || []).forEach(function (s) {
+      var t = s.label + '：' + (STATUS_WORD[s.status] || '') + (s.at ? '（' + hms(s.at) + '）' : '');
+      add(ol, 'li', t);
+    });
+  }
+
+  function poll() {
+    fetch('/api/status', { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) { throw new Error('status'); } return r.json(); })
+      .then(render)
+      .catch(function () { render(null); });
+  }
+
+  $('form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    if (busy || !allowed) { return; }
+    var pin = $('pin').value;
+    $('pin').value = '';  // 押したら欄を空にする
+    if (!/^[0-9]{1,16}$/.test(pin)) { setText($('result'), '暗証番号を数字で入力してください'); return; }
+    busy = true;
+    refreshButton();
+    setText($('result'), '');
+    fetch('/api/failover', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                             body: JSON.stringify({ pin: pin }), cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d && d.accepted === true) { setText($('result'), ''); }
+        else { setText($('result'), REASONS[d && d.reason] || OTHER); }
+      })
+      .catch(function () { setText($('result'), OTHER); })
+      .then(function () { busy = false; refreshButton(); poll(); });
+  });
+
+  poll();
+  setInterval(poll, 2000);
+})();
+</script>
+</body>
+</html>

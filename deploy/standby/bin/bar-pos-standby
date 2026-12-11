@@ -1,0 +1,9 @@
+#!/usr/bin/python3 -I
+# sudo から root で動くので、-I で PYTHON* の環境変数と利用者の site を無視する
+import sys
+
+sys.path.insert(0, '/usr/local/lib/bar-pos-standby')
+
+import barstandby.__main__
+
+sys.exit(barstandby.__main__.main())
